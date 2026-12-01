@@ -121,9 +121,19 @@ def publish(token, aab, track, version_code, name):
         release = {"name": name, "versionCodes": [version_code], "status": "completed"}
         call(token, "PUT", f"{API}/edits/{edit}/tracks/{path}",
              json.dumps({"track": track, "releases": [release]}).encode())
-        call(token, "POST", f"{API}/edits/{edit}:commit")
+        try:
+            call(token, "POST", f"{API}/edits/{edit}:commit")
+            print(f"released {version_code} to {track}")
+        except PlayError as e:
+            # Play refuses to send changes for review on its own in some
+            # states, for example after a rejected update. The release is then
+            # saved, and someone sends it for review in the Play Console.
+            if e.status != 400 or "changesNotSentForReview" not in str(e):
+                raise
+            call(token, "POST", f"{API}/edits/{edit}:commit?changesNotSentForReview=true")
+            print(f"::warning::{version_code} is on {track} but not sent for review: "
+                  "send it in the Play Console under Publishing overview")
         committed = True
-        print(f"released {version_code} to {track}")
     finally:
         if not committed:
             try:

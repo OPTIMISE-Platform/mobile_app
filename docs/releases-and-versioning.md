@@ -153,6 +153,10 @@ Pre-Releases" switch. The job does not hold up the GitHub release, and a
 re-run assigns a bundle that was already uploaded instead of uploading it
 again. The upload replaces the releases on the track with this one and rolls
 it out to all testers of the track; on the closed test that starts the review.
+Where Play does not send changes for review on its own, for example after a
+rejected update, the release is saved without review and the job warns; it
+then has to be sent for review in the Play Console. A version code below the
+one already on the track is refused, since no tester could update to it.
 
 ### Access
 
