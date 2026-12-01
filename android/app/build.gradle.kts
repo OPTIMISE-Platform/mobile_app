@@ -17,13 +17,15 @@ if (keystorePropertiesFile.exists()) {
 // The distribution channel, read from the same .env the app reads at runtime.
 // Only "github" builds update themselves (AppUpdater._updateSupported), so only
 // they declare the permission to install packages; see src/github.
-// Only this one line is parsed, the way flutter_dotenv reads it: the last
-// assignment wins (the workflow appends one), an inline comment and quotes are
-// dropped. java.util.Properties would keep both, and fails on other values.
+// Only this one line is parsed, the way flutter_dotenv reads it: the first
+// assignment wins (Parser.parse keeps a key it has seen), an inline comment and
+// quotes are dropped. Reading it any other way lets the permission and the
+// updater disagree. java.util.Properties would keep comment and quotes, and
+// fails on other values.
 val dotEnvFile = rootProject.file("../.env")
 val distributor = if (!dotEnvFile.exists()) null else dotEnvFile.readLines()
     .map { it.trim() }
-    .lastOrNull { it.startsWith("DISTRIBUTOR=") }
+    .firstOrNull { it.startsWith("DISTRIBUTOR=") }
     ?.substringAfter("=")
     ?.substringBefore(" #")
     ?.trim()

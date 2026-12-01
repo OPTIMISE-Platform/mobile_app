@@ -33,7 +33,9 @@ runs:
           exit 0
         fi
         [[ -n $DOT_ENV ]] || { echo "::error::dot-env is empty"; exit 1; }
-        printf '%s\n' "$DOT_ENV" > .env
+        # A DISTRIBUTOR in the secret is dropped: flutter_dotenv takes the first
+        # assignment of a key, so it would win over the one appended below.
+        printf '%s\n' "$DOT_ENV" | grep -Ev '^[[:space:]]*(export[[:space:]]+)?DISTRIBUTOR[[:space:]]*=' > .env || true
         # play leaves out the updater and REQUEST_INSTALL_PACKAGES, which Play rejects.
         echo "DISTRIBUTOR=$DISTRIBUTOR" >> .env
         # Public platform function ids, kept here so DOT_ENV need not change.
