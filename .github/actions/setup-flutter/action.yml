@@ -1,0 +1,41 @@
+name: "Set up Flutter"
+description: "Flutter from pubspec.yaml, the dependencies and the .env every build and check reads"
+
+inputs:
+  distributor:
+    description: "github or play. Empty writes .env from .env.example, for checks that do not talk to the backend."
+    default: ""
+  dot-env:
+    description: "Content of the DOT_ENV secret. Required with a distributor."
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: subosito/flutter-action@v2
+      with:
+        # environment.flutter in pubspec.yaml, which .fvmrc has to match. An
+        # older Flutter than the pubspec asks for fails in `pub get`.
+        flutter-version-file: pubspec.yaml
+        cache: true
+    - shell: bash
+      run: git config --global url."https://".insteadOf git:// # allows dependency downloads without gpg
+    - shell: bash
+      run: flutter pub get
+    - name: "Prepare environment"
+      shell: bash
+      env:
+        DISTRIBUTOR: ${{ inputs.distributor }}
+        DOT_ENV: ${{ inputs.dot-env }}
+      run: |
+        if [[ -z $DISTRIBUTOR ]]; then
+          cp .env.example .env
+          exit 0
+        fi
+        [[ -n $DOT_ENV ]] || { echo "::error::dot-env is empty"; exit 1; }
+        printf '%s\n' "$DOT_ENV" > .env
+        # play leaves out the updater and REQUEST_INSTALL_PACKAGES, which Play rejects.
+        echo "DISTRIBUTOR=$DISTRIBUTOR" >> .env
+        # Public platform function ids, kept here so DOT_ENV need not change.
+        echo "FUNCTION_SET_BRIGHTNESS=urn:infai:ses:controlling-function:6ce74d6d-7acb-40b7-aac7-49daca214e85" >> .env
+        echo "FUNCTION_SET_COLOR_TEMPERATURE=urn:infai:ses:controlling-function:11ede745-afb3-41a6-98fc-6942d0e9cb33" >> .env

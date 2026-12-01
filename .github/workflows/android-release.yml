@@ -57,63 +57,36 @@ jobs:
           git tag "${{ steps.version.outputs.tag }}" "$GITHUB_SHA"
           git push origin "refs/tags/${{ steps.version.outputs.tag }}"
 
-  release:
+  build-apk:
     needs: version
     if: needs.version.outputs.skip != 'true'
     runs-on: ubuntu-latest
     env:
       NAME: ${{ needs.version.outputs.name }}
       BUILD: ${{ needs.version.outputs.build }}
-      TAG: ${{ needs.version.outputs.tag }}
-      PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: "zulu"
           java-version: "17"
-      - uses: subosito/flutter-action@v2
+      - uses: ./.github/actions/setup-flutter
         with:
-          # Keep in sync with .fvmrc: a version older than the pubspec asks for
-          # fails the release build in `pub get`, which has happened before.
-          flutter-version: "3.47.5"
-      - run: git config --global url."https://".insteadOf git:// # allows dependency downloads without gpg
-      - run: flutter pub get
-      - name: "Prepare environment"
+          distributor: github
+          dot-env: ${{ secrets.DOT_ENV }}
+      - name: "Install signing material"
         run: |
           echo '${{ secrets.SEPL_KEYSTORE }}' | base64 -d > android/sepl.keystore
           echo '${{ secrets.KEY_PROPERTIES }}' | base64 -d > android/key.properties
-          echo '${{ secrets.DOT_ENV }}' > .env
-          echo "DISTRIBUTOR=github" >> .env
-          # Public platform function ids, kept here so DOT_ENV need not change.
-          echo "FUNCTION_SET_BRIGHTNESS=urn:infai:ses:controlling-function:6ce74d6d-7acb-40b7-aac7-49daca214e85" >> .env
-          echo "FUNCTION_SET_COLOR_TEMPERATURE=urn:infai:ses:controlling-function:11ede745-afb3-41a6-98fc-6942d0e9cb33" >> .env
-      - name: "Build app"
+      - name: "Build APK"
         run: flutter build apk --no-tree-shake-icons --build-name "$NAME" --build-number "$BUILD"
-      - name: "Create release"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          # A re-run of this job finds the release from the first attempt.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            exit 0
-          fi
-          flags=(--prerelease)
-          if [[ $PRERELEASE != true ]]; then
-            # Notes from the last stable release, not from the last prerelease.
-            flags=(--latest)
-            previous=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
-            [[ -n $previous ]] && flags+=(--notes-start-tag "$previous")
-          fi
-          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${flags[@]}" \
-            build/app/outputs/flutter-apk/app-release.apk LICENSE
-      - name: "Notify devices"
-        # Pinned to a commit: the action only publishes a moving "latest" tag.
-        uses: senergy-platform/firebase-cloud-messaging-action@de210700a2573098a52c3d0fdac4410a5ea1671b
+      - uses: actions/upload-artifact@v4
         with:
-          CREDENTIALS: ${{ secrets.FCM_CREDENTIALS }}
-          MESSAGE: '{"topic": "${{ needs.version.outputs.prerelease == ''true'' && env.PRERELEASE_TOPIC || ''android'' }}", "data": {"type": "release_info"}}'
+          name: apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          # Long enough to re-run a failed publish on its own.
+          retention-days: 7
 
   play:
     # The same version as an App Bundle for Google Play: dev goes to the
@@ -152,24 +125,16 @@ jobs:
         with:
           distribution: "zulu"
           java-version: "17"
-      - uses: subosito/flutter-action@v2
+      - uses: ./.github/actions/setup-flutter
         if: steps.credentials.outputs.ready == 'true'
         with:
-          # Keep in sync with the release job above and with .fvmrc.
-          flutter-version: "3.47.5"
+          distributor: play
+          dot-env: ${{ secrets.DOT_ENV }}
       - name: "Build app bundle"
         if: steps.credentials.outputs.ready == 'true'
         run: |
-          git config --global url."https://".insteadOf git:// # allows dependency downloads without gpg
-          flutter pub get
           echo '${{ secrets.SEPL_KEYSTORE }}' | base64 -d > android/sepl.keystore
           echo '${{ secrets.KEY_PROPERTIES }}' | base64 -d > android/key.properties
-          echo '${{ secrets.DOT_ENV }}' > .env
-          # Leaves out the updater and REQUEST_INSTALL_PACKAGES, which Play rejects.
-          echo "DISTRIBUTOR=play" >> .env
-          # Public platform function ids, kept here so DOT_ENV need not change.
-          echo "FUNCTION_SET_BRIGHTNESS=urn:infai:ses:controlling-function:6ce74d6d-7acb-40b7-aac7-49daca214e85" >> .env
-          echo "FUNCTION_SET_COLOR_TEMPERATURE=urn:infai:ses:controlling-function:11ede745-afb3-41a6-98fc-6942d0e9cb33" >> .env
           flutter build appbundle --release --no-tree-shake-icons --build-name "$NAME" --build-number "$BUILD"
       - name: "Upload to Google Play"
         if: steps.credentials.outputs.ready == 'true'
@@ -180,9 +145,7 @@ jobs:
           .github/scripts/play-upload.py build/app/outputs/bundle/release/app-release.aab
           "$TRACK" "$BUILD" "$BUILD ($NAME)"
 
-  ios:
-    # Builds next to the release job; ios-attach uploads the result once that
-    # job has created the release.
+  build-ios:
     needs: version
     if: needs.version.outputs.skip != 'true'
     runs-on: macos-15
@@ -195,19 +158,10 @@ jobs:
       - name: "Select Xcode"
         # Keep in step with the Xcode used for local ad hoc builds.
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
-      - uses: subosito/flutter-action@v2
+      - uses: ./.github/actions/setup-flutter
         with:
-          # Keep in sync with the release job above and with .fvmrc.
-          flutter-version: "3.47.5"
-      - run: git config --global url."https://".insteadOf git:// # allows dependency downloads without gpg
-      - run: flutter pub get
-      - name: "Prepare environment"
-        run: |
-          echo '${{ secrets.DOT_ENV }}' > .env
-          echo "DISTRIBUTOR=github" >> .env
-          # Public platform function ids, kept here so DOT_ENV need not change.
-          echo "FUNCTION_SET_BRIGHTNESS=urn:infai:ses:controlling-function:6ce74d6d-7acb-40b7-aac7-49daca214e85" >> .env
-          echo "FUNCTION_SET_COLOR_TEMPERATURE=urn:infai:ses:controlling-function:11ede745-afb3-41a6-98fc-6942d0e9cb33" >> .env
+          distributor: github
+          dot-env: ${{ secrets.DOT_ENV }}
       - name: "Install signing material"
         env:
           IOS_P12: ${{ secrets.IOS_P12 }}
@@ -290,7 +244,7 @@ jobs:
             build/ios/ipa/mobile_app.ipa
             build/ios/ipa/manifest.plist
           if-no-files-found: error
-          # Long enough to re-run a failed ios-attach on its own.
+          # Long enough to re-run a failed publish on its own.
           retention-days: 7
       - name: "Remove signing material"
         if: always()
@@ -299,25 +253,53 @@ jobs:
           rm -f ~/Library/MobileDevice/"Provisioning Profiles"/adhoc.mobileprovision \
             ~/Library/Developer/Xcode/UserData/"Provisioning Profiles"/adhoc.mobileprovision
 
-  ios-attach:
-    # Runs after a failed release job as well: a failing device notification
-    # leaves a complete release behind, and without a release the upload fails
-    # visibly. A failed iOS build leaves the Android release alone.
-    needs: [version, release, ios]
-    if: ${{ !cancelled() && needs.version.outputs.skip != 'true' && needs.ios.result == 'success' }}
+  publish:
+    # One GitHub release with the APK, the IPA and its install manifest. It is
+    # created as a draft and published once every asset is up, so the app
+    # never sees a release with only part of them.
+    needs: [version, build-apk, build-ios]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.version.outputs.tag }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: assets
       - uses: actions/download-artifact@v4
         with:
           name: ios
-          path: ios
-      - name: "Attach to release"
-        # The app offers an iOS update once the manifest exists, so it goes up
-        # after the IPA it points at.
+          path: assets
+      - name: "Create release"
+        shell: bash
         run: |
-          gh release upload "$TAG" ios/mobile_app.ipa --clobber
-          gh release upload "$TAG" ios/manifest.plist --clobber
+          # A re-run finds the release from the first attempt; a draft left by
+          # a failed attempt is replaced, the tag stays.
+          draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || true)
+          if [[ $draft == false ]]; then
+            exit 0
+          elif [[ $draft == true ]]; then
+            gh release delete "$TAG" --yes
+          fi
+          create=(--prerelease)
+          publish=()
+          if [[ $PRERELEASE != true ]]; then
+            # Notes from the last stable release, not from the last prerelease.
+            # A draft cannot be latest, so publishing marks it.
+            create=()
+            publish=(--latest)
+            previous=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+            [[ -n $previous ]] && create+=(--notes-start-tag "$previous")
+          fi
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes "${create[@]}" \
+            assets/app-release.apk assets/mobile_app.ipa assets/manifest.plist LICENSE
+          gh release edit "$TAG" --draft=false "${publish[@]}"
+      - name: "Notify devices"
+        # Pinned to a commit: the action only publishes a moving "latest" tag.
+        uses: senergy-platform/firebase-cloud-messaging-action@de210700a2573098a52c3d0fdac4410a5ea1671b
+        with:
+          CREDENTIALS: ${{ secrets.FCM_CREDENTIALS }}
+          MESSAGE: '{"topic": "${{ needs.version.outputs.prerelease == ''true'' && env.PRERELEASE_TOPIC || ''android'' }}", "data": {"type": "release_info"}}'

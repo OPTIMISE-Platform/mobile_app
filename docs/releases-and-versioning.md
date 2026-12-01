@@ -26,10 +26,17 @@ On `dev` and `master`, the release workflow runs `checks.yml` as its first job
 and goes on only when it passes:
 
 ```
-checks ─▶ version ─┬─▶ release (APK, GitHub release, notification) ─┬─▶ ios-attach
-                   ├─▶ ios (IPA, install manifest) ─────────────────┘
+checks ─▶ version ─┬─▶ build-apk (APK) ───────────────┬─▶ publish (GitHub release, notification)
+                   ├─▶ build-ios (IPA, install manifest) ┘
                    └─▶ play (App Bundle, Google Play track)
 ```
+
+Every job sets up Flutter through `.github/actions/setup-flutter`, which takes
+the version from `environment.flutter` in `pubspec.yaml` and writes `.env`.
+`publish` creates the release as a draft with all assets and publishes it
+afterwards, so a visible release always has the APK, the IPA and the manifest.
+It needs both builds: a failed iOS build holds up the Android release until
+"Re-run failed jobs" succeeds.
 
 A failing check therefore reserves no tag and uses up no build number.
 
@@ -69,7 +76,8 @@ A failure in `checks` ends the run before any tag exists; fix it and push
 again. The tag exists from the moment the `version` job is done, so:
 
 - **Build or notification failed**: use "Re-run failed jobs". It keeps the
-  reserved version, and the release step leaves an existing release alone.
+  reserved version. `publish` leaves a published release alone and replaces a
+  draft left by a failed attempt.
 - **"Re-run all jobs" does nothing**: the commit already carries its tag and is
   skipped. To start over with a new number, delete the tag first.
 - **A tag without a release** still counts. Its build number is used up, and a
@@ -77,13 +85,9 @@ again. The tag exists from the moment the `version` job is done, so:
 
 ## iOS
 
-The `ios` job builds an ad hoc IPA and a `manifest.plist` for installing it
-over the air, next to the Android build. `ios-attach` attaches both to the
-release as `mobile_app.ipa` and `manifest.plist`, the manifest last. It runs
-after the release job, also when that job failed, because a failed device
-notification leaves a complete release behind. Until it is done, a release has
-no IPA yet, and the app on iOS does not offer it. A failed iOS build does not
-hold up the Android release.
+The `build-ios` job builds an ad hoc IPA and a `manifest.plist` for installing
+it over the air, next to the Android build. `publish` attaches both to the
+release as `mobile_app.ipa` and `manifest.plist`.
 
 The iOS version is the tag's version without `-dev.K`, since
 `CFBundleShortVersionString` only takes numbers; the build number is the same
