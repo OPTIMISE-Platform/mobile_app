@@ -6,10 +6,10 @@ commits decide the version, and nothing in the tree is bumped by hand.
 
 ## Scope
 
-Covers `.github/workflows/android-release.yml`, the script
-`.github/scripts/release-version.sh` it calls, the iOS build it runs next
-to the APK, the release topics the app subscribes to, and the Google Play
-build. Not about the
+Covers `.github/workflows/android-release.yml`, the scripts
+`.github/scripts/release-version.sh` and `.github/scripts/play-upload.py` it
+calls, the iOS build it runs next to the APK, the release topics the app
+subscribes to, and the Google Play build. Not about the
 signing material itself — the keystore, `key.properties` and the iOS
 certificate and profile are reconstructed from repository secrets at build
 time and exist nowhere in the tree.
@@ -18,8 +18,8 @@ time and exist nowhere in the tree.
 
 | Push to | Result |
 |---|---|
-| `dev` | APK and ad hoc IPA, tag `0.1.0-dev.3+412`, GitHub release with `prerelease: true` |
-| `master` | APK and ad hoc IPA, tag `0.1.0+420`, GitHub release marked latest |
+| `dev` | APK and ad hoc IPA, tag `0.1.0-dev.3+412`, GitHub release with `prerelease: true`; App Bundle to the Play internal test |
+| `master` | APK and ad hoc IPA, tag `0.1.0+420`, GitHub release marked latest; App Bundle to the Play closed test `Main/Master` |
 | pull requests | `checks.yml`: analyzer, `flutter test`, the versioning script's tests |
 
 On `dev` and `master`, the release workflow runs `checks.yml` as its first job
@@ -27,7 +27,8 @@ and goes on only when it passes:
 
 ```
 checks ─▶ version ─┬─▶ release (APK, GitHub release, notification) ─┬─▶ ios-attach
-                   └─▶ ios (IPA, install manifest) ─────────────────┘
+                   ├─▶ ios (IPA, install manifest) ─────────────────┘
+                   └─▶ play (App Bundle, Google Play track)
 ```
 
 A failing check therefore reserves no tag and uses up no build number.
@@ -135,16 +136,68 @@ Google Play does not allow an app to update itself, and rejects the permission
 when it serves that purpose. A local build without `DISTRIBUTOR` set is
 therefore already a Play build.
 
-Play takes an App Bundle, built with the version of a tag:
+### Tracks
+
+The `play` job builds the App Bundle with the version of the run and rolls it
+out with `play-upload.py`:
+
+| Push to | Play track | Review |
+|---|---|---|
+| `dev` | internal test (`internal`) | none, on devices within minutes |
+| `master` | closed test `Main/Master` | by Google before testers get it |
+
+Play gives each device the highest version code of all tracks its account is
+a tester in. Internal testers therefore get dev and master builds, the closed
+test only master builds; the tester lists take the place of the "Get
+Pre-Releases" switch. The job does not hold up the GitHub release, and a
+re-run assigns a bundle that was already uploaded instead of uploading it
+again. The upload replaces the releases on the track with this one and rolls
+it out to all testers of the track; on the closed test that starts the review.
+
+### Access
+
+The job signs in as a service account of the Google Cloud project
+`optimise-mobile-app`, the Firebase project of the app, with the Google Play
+Android Developer API enabled. Its JSON key is the repository secret
+`PLAY_SERVICE_ACCOUNT`. Without it the job ends after a notice and the run
+stays green, so the workflow works before the account exists; a deleted or
+renamed secret shows only as that notice. The account needs no IAM role in the project; in the Play
+Console, an admin invites its e-mail under "Users and permissions" with the
+permission to release to testing tracks for this app.
+
+### Local build and upload
+
+A local build takes the version of a tag, here with the Flutter version from
+`.fvmrc`:
 
 ```bash
-flutter build appbundle --release --no-tree-shake-icons --build-name 0.3.0 --build-number 460
+fvm flutter build appbundle --release --no-tree-shake-icons --build-name 0.3.0-dev.27 --build-number 478
 ```
+
+`play-upload.py` also runs locally, with a personal access token instead of
+the key: an OAuth client of type "Desktop app" in the project, then
+
+```bash
+gcloud auth application-default login --client-id-file=client.json \
+  --scopes=https://www.googleapis.com/auth/androidpublisher,https://www.googleapis.com/auth/cloud-platform
+PLAY_ACCESS_TOKEN=$(gcloud auth application-default print-access-token) \
+  .github/scripts/play-upload.py build/app/outputs/bundle/release/app-release.aab internal 478 "478 (0.3.0-dev.27)"
+```
+
+A build number used locally has to be reserved with a tag first, as
+`0.3.0-dev.27+478` was, or the next run of the workflow takes it as well and
+Play rejects that upload.
+
+### Signing
 
 Play App Signing signs with the key from `sepl.keystore`, uploaded once, so a
 Play install and a GitHub APK carry the same signature and install over each
-other. Play accepts each `versionCode` once and only above the last upload;
-taking it from a tag keeps it unique across both channels.
+other. Play signs with it since the key upgrade on 2026-12-01, and only
+bundles uploaded after that; the bundles 476 and 477 carry Google's earlier
+key and do not install over a GitHub APK.
+
+Play accepts each `versionCode` once. Taking it from a tag keeps it unique
+across both channels.
 
 ## Keeping the Flutter version in step
 
@@ -153,7 +206,7 @@ The SDK version is pinned in five places, and they have drifted apart before:
 - `.fvmrc`
 - `pubspec.yaml` (`environment: flutter:`)
 - `.vscode/settings.json` (`dart.flutterSdkPath`, rewritten by `fvm use`)
-- the `flutter-version` inputs in both workflows (the release workflow has two)
+- the `flutter-version` inputs in both workflows (the release workflow has three)
 
 A CI version older than what `pubspec.yaml` requires fails in `flutter pub get`,
 which is why the workflows carry a comment at that input.

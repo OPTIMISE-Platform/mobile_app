@@ -115,6 +115,71 @@ jobs:
           CREDENTIALS: ${{ secrets.FCM_CREDENTIALS }}
           MESSAGE: '{"topic": "${{ needs.version.outputs.prerelease == ''true'' && env.PRERELEASE_TOPIC || ''android'' }}", "data": {"type": "release_info"}}'
 
+  play:
+    # The same version as an App Bundle for Google Play: dev goes to the
+    # internal test, master to the closed test "Main/Master". Independent of
+    # the GitHub release, so a failure here leaves that release alone.
+    needs: version
+    if: needs.version.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    env:
+      NAME: ${{ needs.version.outputs.name }}
+      BUILD: ${{ needs.version.outputs.build }}
+      TRACK: ${{ github.ref_name == 'master' && 'Main/Master' || 'internal' }}
+    # One upload per track at a time; a newer pending run replaces an older
+    # one, which only skips a build number a later upload supersedes.
+    concurrency:
+      group: play-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - name: "Check credentials"
+        id: credentials
+        # Until the service account is set up, the job ends here without
+        # failing the run.
+        env:
+          PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+        run: |
+          if [[ -z $PLAY_SERVICE_ACCOUNT ]]; then
+            echo "::notice::Secret PLAY_SERVICE_ACCOUNT is not set, no Play upload"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.credentials.outputs.ready == 'true'
+      - uses: actions/setup-java@v4
+        if: steps.credentials.outputs.ready == 'true'
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        if: steps.credentials.outputs.ready == 'true'
+        with:
+          # Keep in sync with the release job above and with .fvmrc.
+          flutter-version: '3.47.5'
+      - name: "Build app bundle"
+        if: steps.credentials.outputs.ready == 'true'
+        run: |
+          git config --global url."https://".insteadOf git:// # allows dependency downloads without gpg
+          flutter pub get
+          echo '${{ secrets.SEPL_KEYSTORE }}' | base64 -d > android/sepl.keystore
+          echo '${{ secrets.KEY_PROPERTIES }}' | base64 -d > android/key.properties
+          echo '${{ secrets.DOT_ENV }}' > .env
+          # Leaves out the updater and REQUEST_INSTALL_PACKAGES, which Play rejects.
+          echo "DISTRIBUTOR=play" >> .env
+          # Public platform function ids, kept here so DOT_ENV need not change.
+          echo "FUNCTION_SET_BRIGHTNESS=urn:infai:ses:controlling-function:6ce74d6d-7acb-40b7-aac7-49daca214e85" >> .env
+          echo "FUNCTION_SET_COLOR_TEMPERATURE=urn:infai:ses:controlling-function:11ede745-afb3-41a6-98fc-6942d0e9cb33" >> .env
+          flutter build appbundle --release --no-tree-shake-icons --build-name "$NAME" --build-number "$BUILD"
+      - name: "Upload to Google Play"
+        if: steps.credentials.outputs.ready == 'true'
+        # Only this step sees the key, not the build with its third-party code.
+        env:
+          PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
+        run: >
+          .github/scripts/play-upload.py build/app/outputs/bundle/release/app-release.aab
+          "$TRACK" "$BUILD" "$BUILD ($NAME)"
+
   ios:
     # Builds next to the release job; ios-attach uploads the result once that
     # job has created the release.
