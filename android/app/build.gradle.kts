@@ -70,6 +70,7 @@ android {
             resValue("string", "label", "\"OPTI D\"")
         }
         getByName("profile") {
+            applicationIdSuffix = ".profile"
             resValue("string", "label", "\"OPTI P\"")
         }
     }
