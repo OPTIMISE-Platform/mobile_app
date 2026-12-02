@@ -288,8 +288,9 @@ class _HomeState extends State<Home> {
         // and bring the login spinner back for the whole token refresh.
         // Keyed by the epoch, so an account change under mounted tabs
         // remounts them: several screens read their configuration only when
-        // they mount.
-        if (auth.loggedIn) {
+        // they mount. A presumed session shows them before the credentials
+        // are read; should none be there, the login follows.
+        if (auth.loggedIn || auth.presumed) {
           return DeviceTabs(key: ValueKey(AccountEpoch.current));
         }
         if (!auth.isInitialized || auth.loggingIn) {

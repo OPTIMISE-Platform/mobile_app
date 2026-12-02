@@ -66,6 +66,9 @@ class AppInitializer {
     // open is local and cheap; Firebase and Auth (network OIDC discovery)
     // stay parallel. _initCache needs both isar and Auth, so it runs last.
     await openCache();
+    // The tabs mount on the stored marks now, behind the open cache; the read
+    // of the credentials below takes a few hundred milliseconds on Android.
+    Auth().presumeSession();
     await Future.wait([
       _timed('Firebase', FirebaseService.init),
       _timed('Auth', () async {

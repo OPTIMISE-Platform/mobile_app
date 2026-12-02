@@ -20,6 +20,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:logger/logger.dart';
 import 'package:mobile_app/exceptions/api_unavailable_exception.dart';
+import 'package:mobile_app/exceptions/auth_exception.dart';
 import 'package:mobile_app/exceptions/unexpected_status_code_exception.dart';
 import 'package:mobile_app/models/exception_log_element.dart';
 import 'package:mobile_app/services/api_available.dart';
@@ -74,8 +75,11 @@ class ErrorReporter {
   /// Logs [message] with [error] and shows it unless it repeats what is
   /// already on screen. A missing connection is not shown while the platform
   /// is marked unreachable or the local mode is on: the app bar says so.
+  /// Nor a request refused for want of a session: the login screen answers
+  /// it, as after a presumed session that had no credentials.
   static void report(String message, [Object? error, StackTrace? stack]) {
     log(message, error, stack);
+    if (error is AuthException) return;
     if (!isOffline(error)) {
       _show(message);
     } else if (!ApiAvailableService.platformCallsOff) {

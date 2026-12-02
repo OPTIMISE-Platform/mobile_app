@@ -37,6 +37,7 @@ import 'package:mobile_app/models/mgw.dart';
 import 'package:mobile_app/models/network.dart';
 import 'package:mobile_app/models/protocol.dart';
 import 'package:mobile_app/models/service.dart';
+import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/mgw/storage.dart';
 import 'package:mobile_app/services/settings.dart';
 
@@ -262,6 +263,39 @@ void main() {
       expect(c.username, isNull);
       expect(c.subscribed, {cloudTopic});
       expect(live.hasConnection(LiveValues.cloudRoute), isTrue);
+    });
+
+    test('a presumed session connects only once Auth has read the credentials', () async {
+      var certificates = 0;
+      live = LiveValues(
+        lingerFor: Duration.zero,
+        certificate: () async {
+          certificates++;
+          return (certPem: 'cert', keyPem: 'key');
+        },
+        contextOf: (_, __) => SecurityContext(),
+        clientId: ([_ = '']) async => 'optimise-app-test',
+        cloudEndpoint: () => (host: 'mqtt.test', port: 28888),
+      );
+      await Settings.setCredentialsStored(true);
+      addTearDown(() async {
+        await Settings.setCredentialsStored(false);
+        await Auth().resetForTest();
+      });
+      Auth().presumeSession();
+      expect(Auth().presumed, isTrue);
+
+      live.watch(cloudDevice);
+      await pumpEventQueue();
+      expect(made.single.connectCalls, 0);
+      expect(certificates, 0, reason: 'no read of the secure storage ahead of Auth');
+
+      await Auth().init();
+      await pumpEventQueue();
+
+      expect(certificates, 1);
+      expect(made.single.connectCalls, 1);
+      expect(made.single.host, 'mqtt.test');
     });
 
     test('a device behind a paired gateway goes to its broker with the login and no owner in the topic', () async {

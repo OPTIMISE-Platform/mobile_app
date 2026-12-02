@@ -52,6 +52,14 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
 
   bool isInitialized = false;
 
+  /// Set by [presumeSession] until [init] has read the credentials: the
+  /// marks in [Settings] say a session is stored, so the tabs mount before
+  /// the slow read of the secure storage. [getHeaders] waits for that read.
+  bool presumed = false;
+
+  /// Completes when [init] has read the credentials, also when it failed.
+  Completer<void> _initDone = Completer<void>();
+
   factory Auth() => _instance;
 
   Auth._internal() {
@@ -242,15 +250,44 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Reads the stored credentials; no request to the auth server.
+  /// Completes once a [presumed] session is confirmed or refused; at once
+  /// when none is presumed.
+  Future<void> get presumptionSettled =>
+      presumed ? _initDone.future : Future<void>.value();
+
+  /// Sets [presumed] when [Settings] records stored credentials of a known
+  /// account and no logout since. Only before [init] is done: from then on
+  /// [loggedIn] holds what the storage answered. Never throws.
+  void presumeSession() {
+    if (isInitialized || loggedIn) return;
+    try {
+      if (!Settings.getCredentialsStored() ||
+          Settings.getSignedOut() ||
+          Settings.getAccount() == null) {
+        return;
+      }
+    } catch (_) {
+      return;
+    }
+    presumed = true;
+    notifyListeners();
+  }
+
+  /// Reads the stored credentials; no request to the auth server. Ends
+  /// [presumed] also when the read throws, as [getHeaders] waits for it.
   Future<void> init() async {
     if (!_observingLifecycle) {
       _observingLifecycle = true;
       WidgetsBinding.instance.addObserver(this);
     }
-    await _ensureLoaded();
-    isInitialized = true;
-    notifyListeners();
+    try {
+      await _ensureLoaded();
+    } finally {
+      presumed = false;
+      isInitialized = true;
+      if (!_initDone.isCompleted) _initDone.complete();
+      notifyListeners();
+    }
   }
 
   Future<void> _ensureLoaded() async {
@@ -1256,6 +1293,9 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     _readFailed = false;
     loggedIn = false;
     isInitialized = false;
+    presumed = false;
+    if (!_initDone.isCompleted) _initDone.complete();
+    _initDone = Completer<void>();
   }
 
   /// Every logout, with or without the revocation before it: no step needs
@@ -1304,6 +1344,8 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<Map<String, String>> getHeaders() async {
     if (headersOverride != null) return headersOverride!();
+    // The tabs of a presumed session ask before the credentials are read.
+    if (presumed) await _initDone.future;
     if (!loggedIn && _readFailed) await _ensureLoaded();
     if (!loggedIn) {
       notifyListeners();

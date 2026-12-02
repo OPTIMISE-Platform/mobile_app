@@ -19,6 +19,7 @@ import "dart:io";
 import "package:dio/dio.dart";
 import "package:flutter_test/flutter_test.dart";
 import "package:mobile_app/exceptions/api_unavailable_exception.dart";
+import "package:mobile_app/exceptions/auth_exception.dart";
 import "package:mobile_app/exceptions/unexpected_status_code_exception.dart";
 import "package:mobile_app/shared/error_reporter.dart";
 
@@ -108,6 +109,11 @@ void main() {
       ErrorReporter.report(
           "Could not load devices", UnexpectedStatusCodeException(500, "x"));
       expect(shown, ["Could not load devices"]);
+    });
+
+    test("a request refused for want of a session shows nothing", () {
+      ErrorReporter.report("Could not load devices", AuthException("Not logged in"));
+      expect(shown, isEmpty);
     });
 
     test("reportOffline needs no exception to inspect", () {

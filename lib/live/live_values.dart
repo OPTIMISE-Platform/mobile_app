@@ -35,6 +35,7 @@ import 'package:mobile_app/models/mgw.dart';
 import 'package:mobile_app/models/protocol.dart';
 import 'package:mobile_app/models/service.dart';
 import 'package:mobile_app/native_pipe.dart';
+import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/services/mgw/gateway_host.dart';
 import 'package:mobile_app/services/protocols.dart';
@@ -462,6 +463,11 @@ class LiveValues with WidgetsBindingObserver {
     conn.retry?.cancel();
     conn.retry = null;
     try {
+      // Not on a presumed session: it may turn out to have no credentials,
+      // and the reads of the certificate would queue ahead of Auth's read of
+      // them in the secure storage, which answers one call at a time.
+      await Auth().presumptionSettled;
+      if (conn.closed || _paused) return;
       final params = await _paramsOf(conn.route);
       if (conn.closed || _paused) return;
       if (params == null) {
