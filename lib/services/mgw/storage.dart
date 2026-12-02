@@ -76,11 +76,8 @@ class MgwStorage {
   // shared set cannot overwrite credentials a pairing stored meanwhile.
   static final _listLock = Mutex();
 
-  // Without resetOnError: on Android every store shares one file, and its
-  // reset would delete the other stores' values too.
-  static const _secure = GuardedSecureStorage(FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
-  ));
+  static const _secure = GuardedSecureStorage(
+      FlutterSecureStorage(aOptions: secureStorageAndroidOptions));
 
   static final _logger = Logger(
     printer: SimplePrinter(),

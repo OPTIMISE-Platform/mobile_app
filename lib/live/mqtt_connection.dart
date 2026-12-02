@@ -267,11 +267,8 @@ class LiveConnection {
   return (host: uri.host, port: uri.port);
 }
 
-// Without resetOnError: on Android every store shares one file, and its reset
-// would delete the other stores' values too.
-const _liveSecure = GuardedSecureStorage(FlutterSecureStorage(
-  aOptions: AndroidOptions(encryptedSharedPreferences: true),
-));
+const _liveSecure = GuardedSecureStorage(
+    FlutterSecureStorage(aOptions: secureStorageAndroidOptions));
 
 const _installIdKey = 'live-mqtt-install-id';
 

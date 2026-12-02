@@ -48,11 +48,8 @@ const preReleaseTopic = 'android-prerelease';
 mixin NotificationMixin on ChangeNotifier {
   static final _logger = Logger(printer: SimplePrinter());
 
-  // Without resetOnError: on Android every store shares one file, and its
-  // reset would delete the other stores' values too.
-  static const _storage = GuardedSecureStorage(FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
-  ));
+  static const _storage = GuardedSecureStorage(
+      FlutterSecureStorage(aOptions: secureStorageAndroidOptions));
   static final _messageMutex = Mutex();
   final _fcmTokenMutex = Mutex();
   final _notificationsMutex = Mutex();

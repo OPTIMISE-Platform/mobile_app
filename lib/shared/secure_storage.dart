@@ -19,6 +19,14 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// What the start's check of the Android secure storage found, for this
 /// process (`AppInitializer.checkSecureStorage`).
+/// The Android options of every store. They have to agree: the plugin keeps
+/// the options of the first call for the whole run. Without resetOnError,
+/// which 10.x turns on by default: every store shares one file, and a reset
+/// after a read error would delete the login and the gateway pairings with it.
+/// [AppInitializer.checkSecureStorage] decides when the file is reset. The
+/// file of 9.x (EncryptedSharedPreferences) is migrated at the first access.
+const secureStorageAndroidOptions = AndroidOptions(resetOnError: false);
+
 class SecureStorageHealth {
   SecureStorageHealth._();
 

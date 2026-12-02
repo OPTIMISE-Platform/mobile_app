@@ -9,6 +9,8 @@
         <exclude domain="sharedpref" path="FlutterSecureStorage.xml" />
         <exclude domain="sharedpref" path="FlutterSecureStorage.xml.bak" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:FlutterSecureStorage.xml" />
         <exclude domain="file" path="openidconnect_secure_storage/" />
         <exclude domain="root" path="app_flutter/secure_storage_marks.box.hive" />
         <exclude domain="root" path="app_flutter/secure_storage_marks.box.hivec" />
@@ -18,6 +20,8 @@
         <exclude domain="sharedpref" path="FlutterSecureStorage.xml" />
         <exclude domain="sharedpref" path="FlutterSecureStorage.xml.bak" />
         <exclude domain="sharedpref" path="FlutterSecureKeyStorage.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration.xml" />
+        <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:FlutterSecureStorage.xml" />
         <exclude domain="file" path="openidconnect_secure_storage/" />
         <exclude domain="root" path="app_flutter/secure_storage_marks.box.hive" />
         <exclude domain="root" path="app_flutter/secure_storage_marks.box.hivec" />

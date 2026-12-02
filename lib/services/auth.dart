@@ -27,6 +27,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:logger/logger.dart';
 import 'package:mobile_app/shared/account_epoch.dart';
+import 'package:mobile_app/shared/secure_storage.dart';
 import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
 import 'package:mobile_app/services/api_available.dart';
@@ -128,11 +129,9 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   /// conversion to a [Duration] cannot overflow.
   static const _maxDeviceSeconds = 86400;
 
-  // Without resetOnError, as every store of the app: on Android they share
-  // one file, and a reset after a read error would delete these credentials.
   static const _storage = FlutterSecureStorage(
     iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+    aOptions: secureStorageAndroidOptions,
   );
   static const _credentialsKey = 'auth_credentials';
 

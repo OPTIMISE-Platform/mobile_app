@@ -125,9 +125,8 @@ class AppInitializer {
   static Duration secureStorageTimeout = const Duration(seconds: 5);
 
   /// On Android flutter_secure_storage keeps every store in this one file.
-  static const _secureStorage = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
-  );
+  static const _secureStorage =
+      FlutterSecureStorage(aOptions: secureStorageAndroidOptions);
 
   /// Messages of errors that recur on every read of the same file, found in
   /// the Java stack trace the plugin sends as the details: a key or value that

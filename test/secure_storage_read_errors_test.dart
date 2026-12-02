@@ -33,6 +33,7 @@ import 'package:mobile_app/services/mgw/auth_service.dart';
 import 'package:mobile_app/services/mgw/restricted.dart';
 import 'package:mobile_app/services/mgw/storage.dart';
 import 'package:mobile_app/shared/remote_message_encoder.dart';
+import 'package:mobile_app/shared/secure_storage.dart';
 
 import 'fake_backend.dart';
 import 'golden_helper.dart';
@@ -114,6 +115,15 @@ void main() {
     expect(store.data, before);
     expect(store.data[credentials], isNotNull);
   }
+
+  // flutter_secure_storage 10 turns resetOnError on by default; a reset
+  // after one read error would delete every store's values in the shared file.
+  test('the stores keep their values after a read error', () {
+    final options = secureStorageAndroidOptions.toMap();
+    expect(options['resetOnError'], 'false');
+    expect(options['migrateOnAlgorithmChange'], 'true',
+        reason: 'moves the values of 9.x into the current ciphers');
+  });
 
   group('the queued push messages', () {
     test('that cannot be read are kept for the next resume', () async {
