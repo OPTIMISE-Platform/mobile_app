@@ -92,6 +92,14 @@ class LiveValues with WidgetsBindingObserver {
   final ({String host, int port})? Function() _cloudEndpoint;
   final Future<Protocol?> Function(String id) _protocol;
   final Future<DeviceInstance?> Function(String id) _deviceById;
+  Duration _linger;
+
+  /// How long a connection stays up after its last device was released. A
+  /// list that reloads drops all its rows for a moment; within this time their
+  /// new rows find the connection still up instead of opening a new one and
+  /// missing the events in between. Below [outageAfter], so a lingering
+  /// connection never shows as an outage.
+  static const linger = Duration(seconds: 5);
 
   /// The parameters are the seams of the tests; the app uses [instance].
   @visibleForTesting
@@ -104,7 +112,9 @@ class LiveValues with WidgetsBindingObserver {
     ({String host, int port})? Function()? cloudEndpoint,
     Future<Protocol?> Function(String id)? protocol,
     Future<DeviceInstance?> Function(String id)? deviceById,
-  })  : _now = now ?? DateTime.now,
+    Duration lingerFor = linger,
+  })  : _linger = lingerFor,
+        _now = now ?? DateTime.now,
         _certificate = certificate ?? ClientCertificates.current,
         _contextOf = contextOf ?? _realContext,
         _gatewayLogin = gatewayLogin ?? loadMgwBrokerCredentials,
@@ -152,6 +162,11 @@ class LiveValues with WidgetsBindingObserver {
   /// Sets [outages] directly, for tests of the banner.
   @visibleForTesting
   set outagesForTest(List<LiveOutage> value) => _outages.value = value;
+
+  /// Sets the linger of this instance; widget tests use [Duration.zero], which
+  /// closes a connection at its last release.
+  @visibleForTesting
+  set lingerForTest(Duration value) => _linger = value;
 
   /// Whether a connection of [routeKey] exists; for tests and diagnostics.
   @visibleForTesting
@@ -250,6 +265,12 @@ class LiveValues with WidgetsBindingObserver {
     watch.routeKey = route.key;
     watch.topic = route.topic;
     final conn = _conns[route.key] ?? _open(route);
+    if (conn.idle != null) {
+      conn.idle!.cancel();
+      conn.idle = null;
+      // An outage that started before it went idle counts from now on again.
+      if (conn.connection.state != LiveConnectionState.connected) _down(conn);
+    }
     conn.connection.subscribe(route.topic);
   }
 
@@ -261,7 +282,23 @@ class LiveValues with WidgetsBindingObserver {
     final conn = _conns[key];
     if (conn == null) return;
     conn.connection.unsubscribe(topic);
-    if (!_watches.values.any((w) => w.routeKey == key)) _close(conn);
+    if (!_watches.values.any((w) => w.routeKey == key)) _idle(conn);
+  }
+
+  /// [conn] has no device left: closed after [_linger] unless one comes back.
+  /// Not an outage meanwhile, since no view wants it.
+  void _idle(_Conn conn) {
+    if (_linger == Duration.zero) {
+      _close(conn);
+      return;
+    }
+    if (conn.idle != null) return;
+    _clearOutage(conn);
+    _publishOutages();
+    conn.idle = Timer(_linger, () {
+      conn.idle = null;
+      _close(conn);
+    });
   }
 
   void _rerouteAll() {
@@ -353,6 +390,8 @@ class LiveValues with WidgetsBindingObserver {
 
   void _close(_Conn conn) {
     conn.closed = true;
+    conn.idle?.cancel();
+    conn.idle = null;
     conn.retry?.cancel();
     conn.messageSub?.cancel();
     conn.stateSub?.cancel();
@@ -367,10 +406,10 @@ class LiveValues with WidgetsBindingObserver {
   /// [conn] has no connection: an outage once it stays so for [outageAfter].
   /// Not while paused, when no connection is wanted.
   void _down(_Conn conn) {
-    if (conn.closed || _paused || conn.outage || conn.downTimer != null) return;
+    if (conn.closed || _paused || conn.idle != null || conn.outage || conn.downTimer != null) return;
     conn.downTimer = Timer(outageAfter, () {
       conn.downTimer = null;
-      if (conn.closed || _paused) return;
+      if (conn.closed || _paused || conn.idle != null) return;
       conn.outage = true;
       _logger.d('Live ${conn.route.key}: no connection for ${outageAfter.inSeconds} s');
       _publishOutages();
@@ -713,6 +752,9 @@ class _Conn {
   Timer? retry;
   int failures = 0;
   bool closed = false;
+
+  /// Runs while no device uses the connection, until it is closed.
+  Timer? idle;
 
   /// Runs while the connection is wanted but down, until it counts as an
   /// [outage].

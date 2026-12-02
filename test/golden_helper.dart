@@ -27,6 +27,7 @@ import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/mgw/storage.dart';
 import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/shared/display_time.dart';
+import 'package:mobile_app/live/live_values.dart';
 import 'package:mobile_app/live/mqtt_connection.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
 import 'package:mobile_app/shared/http_client_adapter.dart';
@@ -73,6 +74,8 @@ Future<void> setUpGoldenEnvironment() async {
   // A screen that watches live values would otherwise open a real MQTT
   // connection, whose connect timer outlives the test.
   LiveConnection.factory = OfflineLiveConnection.new;
+  // A released connection would otherwise linger past the end of the test.
+  LiveValues.instance.lingerForTest = Duration.zero;
   // The sensor tabs, dashboards and favorites are stored per account.
   if (Settings.getAccount() == null) await Settings.setAccount("test-account");
   FlutterSecureStorage.setMockInitialValues({});

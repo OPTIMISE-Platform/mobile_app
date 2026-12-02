@@ -188,6 +188,8 @@ void main() {
       return c;
     };
     live = LiveValues(
+      // Closes at the last release; the group 'linger' tests the delay.
+      lingerFor: Duration.zero,
       now: () => now,
       certificate: () async => (certPem: 'cert', keyPem: 'key'),
       contextOf: (_, __) {
@@ -809,6 +811,7 @@ void main() {
       var login = (username: 'user', password: 'old');
       live.accountChanged();
       live = LiveValues(
+        lingerFor: Duration.zero,
         gatewayLogin: (_) async => login,
         clientId: ([suffix = '']) async => 'optimise-app-test',
         cloudEndpoint: () => null,
@@ -874,6 +877,7 @@ void main() {
       live.accountChanged();
 
       live = LiveValues(
+        lingerFor: Duration.zero,
         certificate: () async => null,
         cloudEndpoint: () => (host: 'mqtt.test', port: 28888),
         clientId: ([suffix = '']) async => 'optimise-app-test',
@@ -920,6 +924,54 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
       expect(live.outages.value, [platform]);
       live.accountChanged();
+    });
+  });
+
+  group('linger', () {
+    late LiveValues lingering;
+
+    setUp(() {
+      lingering = LiveValues(
+        certificate: () async => (certPem: 'cert', keyPem: 'key'),
+        contextOf: (_, __) => SecurityContext(),
+        clientId: ([suffix = '']) async => 'optimise-app-test',
+        cloudEndpoint: () => (host: 'mqtt.test', port: 28888),
+      );
+    });
+
+    tearDown(() => lingering.accountChanged());
+
+    testWidgets('a device watched again within the linger reuses the connection', (tester) async {
+      lingering.watch(cloudDevice).release();
+      await tester.pump();
+      final c = made.single;
+      expect(c.subscribed, isEmpty);
+      expect(c.disconnectCalls, 0);
+
+      await tester.pump(LiveValues.linger - const Duration(seconds: 1));
+      lingering.watch(cloudDevice);
+      await tester.pump(const Duration(seconds: 10));
+      expect(made, hasLength(1));
+      expect(c.subscribed, {cloudTopic});
+      expect(c.disconnectCalls, 0);
+      expect(lingering.hasConnection(LiveValues.cloudRoute), isTrue);
+    });
+
+    testWidgets('a connection without devices closes after the linger and is no outage meanwhile', (tester) async {
+      outcomeOfNew = LiveConnectionState.disconnected;
+      final handle = lingering.watch(cloudDevice);
+      await tester.pump(LiveValues.outageAfter);
+      expect(lingering.outages.value, hasLength(1));
+
+      handle.release();
+      await tester.pump();
+      expect(lingering.outages.value, isEmpty);
+      expect(made.single.disconnectCalls, 0);
+
+      await tester.pump(LiveValues.linger);
+      expect(made.single.disconnectCalls, 1);
+      expect(lingering.hasConnection(LiveValues.cloudRoute), isFalse);
+      expect(lingering.outages.value, isEmpty);
     });
   });
 

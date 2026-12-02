@@ -21,6 +21,7 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/config/functions/function_config.dart';
+import 'package:mobile_app/live/live_values.dart';
 import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/services/haptic_feedback_proxy.dart';
@@ -62,6 +63,34 @@ class _DeviceListItemState extends State<DeviceListItem> {
   // widget it needed a didUpdateWidget copy to carry it across, and made the
   // widget mutable.
   bool _expanded = false;
+
+  /// The row follows its device's events while it is built, so a switch
+  /// changed elsewhere shows its new state here too. A list builds only the
+  /// rows on screen and a little beyond.
+  late LiveHandle _live;
+
+  @override
+  void initState() {
+    super.initState();
+    _live = LiveValues.instance.watch(widget._device);
+  }
+
+  @override
+  void didUpdateWidget(DeviceListItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget._device, widget._device)) return;
+    // A reload replaces the device objects: the new one is watched before the
+    // old one is released, so the subscription survives.
+    final next = LiveValues.instance.watch(widget._device);
+    _live.release();
+    _live = next;
+  }
+
+  @override
+  void dispose() {
+    _live.release();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {

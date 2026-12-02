@@ -7,7 +7,8 @@ from the paired gateway or from the platform, converted in the app.
 
 Covers `lib/live/` (`LiveValues`, `LiveConnection`, `ClientCertificates`,
 `raw_output.dart`, `raw_value_source.dart`, `conversion/`), the views that
-watch (detail page of a device, sensors page, PV visualization widget), the
+watch (detail page of a device, device rows of the lists, sensors page, PV
+visualization widget), the
 broker login of a gateway pairing, and the live banner in `MyAppBar`.
 
 Not about loading values on open or refresh, which goes through device
@@ -22,11 +23,20 @@ page and group pins get no live values.
   (`_syncLive`). A load replaces the device objects, so it watches the new
   object before it releases the old one; the subscription and the connection
   survive the reload.
+- A device row (`DeviceListItem`, in the device, favorite, location, network
+  and device class lists) watches its device while it is built, so only the
+  rows on screen and in the list's cache extent subscribe. A reload that hands
+  the row a new object watches it before the old one is released.
 - The PV visualization widget calls `watchRaw(source, onValue)` for each of
   its `/db/v3/raw-value` request URLs (`RawValueSource.fromUrl`) and
   recomputes the flow with the one new value.
 - Watches are counted per device. The first one subscribes, the last release
-  unsubscribes, and a connection exists while one of its devices is watched.
+  unsubscribes, and a connection exists while one of its devices is watched
+  and for `LiveValues.linger` (5 s) after the last release. A list that
+  reloads, or a switch between the device and favorite tabs, drops its rows
+  for a moment; their new rows find the connection still up. A pushed page
+  (detail page, settings) keeps the list below it built, so its rows stay
+  watched for as long as the page is open.
   Every object that was watched for a device gets the values, not only the
   first.
 
@@ -133,7 +143,8 @@ connection reconnects and subscribes again.
 ## When a connection is missing
 
 A connection that a view wants and that is not up counts as an outage after
-`LiveValues.outageAfter` (10 s): not connected yet, dropped, login refused,
+`LiveValues.outageAfter` (10 s); a lingering connection is not wanted and
+counts as none: not connected yet, dropped, login refused,
 or no certificate. A drop that is over within that time counts as nothing.
 `LiveValues.outages` lists the sources, the platform first; `AppState`
 notifies on every change, and `MyAppBar` shows "No live values from …" below
