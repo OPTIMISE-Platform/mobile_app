@@ -108,6 +108,65 @@ void main() {
     });
   });
 
+  group('refresh', () {
+    /// Answers every request by its column from [answers]; a column missing
+    /// there fails like a request that does not reach the platform.
+    Future<SmSePvFlow> loaded(Map<String, dynamic> answers) async {
+      final w = await flow();
+      w.load = (request) async {
+        final column = Uri.parse(request.url).queryParameters['column']!;
+        if (!answers.containsKey(column)) throw Exception('unreachable $column');
+        return answers[column];
+      };
+      return w;
+    }
+
+    test('a null answer leaves only that flow without a value', () async {
+      final w = await loaded({
+        'solar': 7,
+        'charge': 0,
+        'discharge': null,
+        'grid1': 470.5,
+        'grid2': '29.5',
+        'battery': 'not a number',
+      });
+      await w.refreshInternal();
+      expect(w.flows['solar'], 7);
+      expect(w.flows['grid'], 500);
+      expect(w.flows['household'], 507, reason: 'grid + solar, no discharge');
+      expect(w.flows['battery'], isNull);
+      expect(w.flows['batteryToHousehold'], isNull);
+    });
+
+    test('a null answer clears the value of an earlier refresh', () async {
+      final w = await loaded({'solar': 100, 'grid1': 10, 'grid2': 20});
+      await expectLater(w.refreshInternal(), throwsException);
+      expect(w.flows['solar'], 100);
+      expect(w.flows['grid'], 30);
+
+      w.load = (request) async => null;
+      await w.refreshInternal();
+      expect(w.flows['solar'], isNull);
+      expect(w.flows['grid'], 0);
+    });
+
+    test('a failing request keeps its last value, the others are set and the failure is reported', () async {
+      final w = await loaded({'solar': 100, 'charge': 0, 'discharge': 0, 'grid1': 10, 'grid2': 20, 'battery': 50});
+      await w.refreshInternal();
+
+      final answers = {'charge': 0, 'discharge': 0, 'grid1': 40, 'grid2': 20, 'battery': 60};
+      w.load = (request) async {
+        final column = Uri.parse(request.url).queryParameters['column']!;
+        if (!answers.containsKey(column)) throw Exception('unreachable $column');
+        return answers[column];
+      };
+      await expectLater(w.refreshInternal(), throwsA(isA<Exception>()));
+      expect(w.flows['solar'], 100);
+      expect(w.flows['grid'], 60);
+      expect(w.flows['battery'], 60);
+    });
+  });
+
   group('live watches of the widget', () {
     testWidgets('watches every raw-value request, applies a value and releases on dispose', (tester) async {
       final w = await flow();

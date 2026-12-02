@@ -93,47 +93,59 @@ class SmSePvFlow extends SmartServiceModuleWidget {
   double? _solarGeneration, _chargePower, _dischargePower, _batteryLevel;
   final Map<Request, double> _gridValues = Map.identity();
 
+  /// Performs [request] and returns the body of its answer; a test brings its
+  /// own.
+  @visibleForTesting
+  Future<dynamic> Function(Request request) load =
+      (request) async => (await request.perform()).data;
+
+  /// The number in a `raw-value` answer or live value; null for `null`, for
+  /// text that is no number and for NaN or infinity.
+  static double? _number(dynamic value) {
+    final number = value is num
+        ? value.toDouble()
+        : value is String
+            ? double.tryParse(value)
+            : null;
+    return number != null && number.isFinite ? number : null;
+  }
+
+  /// Loads every request on its own. An answer without a number leaves that
+  /// one flow without a value, the others are shown. A request that fails
+  /// keeps its last value; the first failure is rethrown once all values are
+  /// set, so the refresh still reports it.
   @override
   Future<void> refreshInternal() async {
-    final List<Future> futures = [];
-    double? solarGeneration;
-    double? chargePower;
-    double? dischargePower;
-    final grid = <Request, double>{};
-    double? batteryLevel;
+    Object? failure;
+    StackTrace? failureStack;
 
-    futures.add(solarGenerationRequest
-            ?.perform()
-            .then((value) => solarGeneration = double.parse(value.data)) ??
-        Future.value(null));
-    futures.add(chargePowerRequest
-            ?.perform()
-            .then((value) => chargePower = double.parse(value.data)) ??
-        Future.value(null));
-    futures.add(dischargePowerRequest
-            ?.perform()
-            .then((value) => dischargePower = double.parse(value.data)) ??
-        Future.value(null));
-    for (final req in gridConsumptionRequests) {
-      futures.add(req.perform().then((value) {
-        grid[req] = double.parse(value.data);
-      }));
+    Future<void> loadInto(Request? request, void Function(double?) set) async {
+      if (request == null) return;
+      try {
+        set(_number(await load(request)));
+      } catch (e, s) {
+        failure ??= e;
+        failureStack ??= s;
+      }
     }
-    futures.add(batteryLevelRequest
-            ?.perform()
-            .then((value) => batteryLevel = double.parse(value.data)) ??
-        Future.value(null));
 
-    await Future.wait(futures);
+    await Future.wait([
+      loadInto(solarGenerationRequest, (v) => _solarGeneration = v),
+      loadInto(chargePowerRequest, (v) => _chargePower = v),
+      loadInto(dischargePowerRequest, (v) => _dischargePower = v),
+      for (final request in gridConsumptionRequests)
+        loadInto(request, (v) {
+          if (v == null) {
+            _gridValues.remove(request);
+          } else {
+            _gridValues[request] = v;
+          }
+        }),
+      loadInto(batteryLevelRequest, (v) => _batteryLevel = v),
+    ]);
 
-    _solarGeneration = solarGeneration;
-    _chargePower = chargePower;
-    _dischargePower = dischargePower;
-    _batteryLevel = batteryLevel;
-    _gridValues
-      ..clear()
-      ..addAll(grid);
     computeFlow();
+    if (failure != null) Error.throwWithStackTrace(failure!, failureStack!);
   }
 
   /// Takes a live value of [request] and recomputes the flow. Ignores a request
@@ -248,12 +260,8 @@ class SmSePvFlow extends SmartServiceModuleWidget {
       final source = RawValueSource.fromUrl(request.url);
       if (source == null) continue;
       handles.add(live.watchRaw(source, (value, time) {
-        final number = value is num
-            ? value.toDouble()
-            : value is String
-                ? double.tryParse(value)
-                : null;
-        if (number == null || !number.isFinite) return;
+        final number = _number(value);
+        if (number == null) return;
         setRequestValue(request, number);
       }));
     }
