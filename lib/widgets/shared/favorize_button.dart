@@ -27,6 +27,7 @@ import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/widgets/shared/toast.dart';
 
+import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/shared/isar.dart';
 
 class FavorizeButton extends StatelessWidget {
@@ -51,6 +52,9 @@ class FavorizeButton extends StatelessWidget {
   static final _m = Mutex();
 
   click() async {
+    // A tap belongs to the account it was made under; after a switch it lands
+    // in neither that account's lists nor the next one's database.
+    final epoch = AccountEpoch.current;
     if (Settings.getAccount() == null) {
       // The lists are keyed by account; without one the toggle would light the
       // star up and be gone again on the next fetch.
@@ -58,6 +62,7 @@ class FavorizeButton extends StatelessWidget {
       return;
     }
     await _m.protect(() async {
+      if (epoch != AccountEpoch.current) return;
       // The id list is what a favorite actually is; the flag on the cached row
       // is only the mirror the Isar favorites query filters on. The next state
       // comes from that mirror, because it is what build() drew and therefore
@@ -73,9 +78,8 @@ class FavorizeButton extends StatelessWidget {
         }
         await Settings.setFavoriteDeviceIds(ids);
         _device.favorite = next;
-        await isar?.writeTxn(() async {
-          await isar!.deviceInstances.put(_device);
-        });
+        await AccountDb.writeIfCurrent(
+            epoch, (db) => db.deviceInstances.put(_device));
         _device.notifyStateChanged();
       } else {
         final next = !_group!.favorite;
@@ -87,16 +91,16 @@ class FavorizeButton extends StatelessWidget {
         }
         await Settings.setFavoriteGroupIds(ids);
         _group.favorite = next;
-        await isar?.writeTxn(() async {
+        await AccountDb.writeIfCurrent(epoch, (db) async {
           if (!_group.criteriaMayPredateAspectLists) {
-            await isar!.deviceGroups.put(_group);
+            await db.deviceGroups.put(_group);
             return;
           }
           // Only the mirror: this object's criteria may be older than the row.
-          final row = await isar!.deviceGroups.get(_group.isarId);
+          final row = await db.deviceGroups.get(_group.isarId);
           if (row == null) return;
           row.favorite = next;
-          await isar!.deviceGroups.put(row);
+          await db.deviceGroups.put(row);
         });
         _group.notifyStateChanged();
       }

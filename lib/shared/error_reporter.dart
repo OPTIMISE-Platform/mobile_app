@@ -19,6 +19,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:logger/logger.dart';
+import 'package:mobile_app/exceptions/account_changed_exception.dart';
 import 'package:mobile_app/exceptions/api_unavailable_exception.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
 import 'package:mobile_app/exceptions/unexpected_status_code_exception.dart';
@@ -76,10 +77,11 @@ class ErrorReporter {
   /// already on screen. A missing connection is not shown while the platform
   /// is marked unreachable or the local mode is on: the app bar says so.
   /// Nor a request refused for want of a session: the login screen answers
-  /// it, as after a presumed session that had no credentials.
+  /// it, as after a presumed session that had no credentials. Nor one
+  /// cancelled because the account changed, whose result nobody waits for.
   static void report(String message, [Object? error, StackTrace? stack]) {
     log(message, error, stack);
-    if (error is AuthException) return;
+    if (error is AuthException || AccountChangedException.isIn(error)) return;
     if (!isOffline(error)) {
       _show(message);
     } else if (!ApiAvailableService.platformCallsOff) {

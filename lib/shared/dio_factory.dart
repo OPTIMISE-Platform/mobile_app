@@ -18,12 +18,14 @@
 import 'package:dio/dio.dart';
 import 'package:dio_cache_interceptor/dio_cache_interceptor.dart';
 import 'package:flutter/foundation.dart';
-import 'package:http_cache_hive_store/http_cache_hive_store.dart';
 import 'package:pretty_dio_logger/pretty_dio_logger.dart';
 
+import '../services/account_registry.dart';
 import '../services/cache_helper.dart';
+import '../services/settings.dart';
 import 'api_available_interceptor.dart';
 import 'http_client_adapter.dart';
+import 'token_guard.dart';
 
 /// [cached7] and [cached365] serve from the Hive HTTP cache without asking the
 /// backend (forceCache). Only data that may be stale for that long belongs
@@ -38,17 +40,30 @@ class DioFactory {
   // Memoizes the FUTURE, not the instance: with the instance-map two
   // concurrent first callers both built a Dio (each with its own HiveCacheStore
   // and HttpClient) and the loser was silently orphaned.
-  static final Map<DioConfig, Future<Dio>> _instances = {};
+  static final Map<(DioConfig, String?), Future<Dio>> _instances = {};
 
-  static Future<Dio> create(DioConfig config) =>
-      _instances.putIfAbsent(config, () => _buildForConfig(config));
+  /// The Dio of [config]. One with an HTTP cache keeps that cache per account
+  /// slot, by default the slot in use at the call; the others are shared.
+  /// Without a slot in use it caches nothing.
+  static Future<Dio> create(DioConfig config, {String? slot}) {
+    final key = (config, _cached(config) ? slot ?? _slotInUse() : null);
+    return _instances.putIfAbsent(key, () => _buildForConfig(config, key.$2));
+  }
 
-  static Future<Dio> _buildForConfig(DioConfig config) async {
+  static bool _cached(DioConfig config) =>
+      config == DioConfig.cached7 || config == DioConfig.cached365;
+
+  static String? _slotInUse() =>
+      Settings.isInitialized ? Settings.activeSlot() : AccountSlots.legacy;
+
+  static Future<Dio> _buildForConfig(DioConfig config, String? slot) async {
+    if (_cached(config) && slot == null) config = DioConfig.standard;
     return switch (config) {
       DioConfig.cached7 => _buildDio(
         config,
+        slot: slot,
         cacheOptions: CacheOptions(
-          store: HiveCacheStore(await CacheHelper.getCacheFile()),
+          store: await CacheHelper.httpCacheStore(slot!),
           policy: CachePolicy.forceCache,
           maxStale: const Duration(days: 7),
           priority: CachePriority.normal,
@@ -62,8 +77,9 @@ class DioFactory {
       ),
       DioConfig.cached365 => _buildDio(
         config,
+        slot: slot,
         cacheOptions: CacheOptions(
-          store: HiveCacheStore(await CacheHelper.getCacheFile()),
+          store: await CacheHelper.httpCacheStore(slot!),
           policy: CachePolicy.forceCache,
           maxStale: const Duration(days: 365),
           priority: CachePriority.normal,
@@ -102,9 +118,11 @@ class DioFactory {
     };
   }
 
-  static Dio _buildDio(DioConfig config, {CacheOptions? cacheOptions, BaseOptions? baseOptions,}) {
+  static Dio _buildDio(DioConfig config, {CacheOptions? cacheOptions, BaseOptions? baseOptions, String? slot}) {
     return Dio(baseOptions ?? BaseOptions())
       ..interceptors.addAll([
+        // First: a refused request neither reads nor writes the HTTP cache.
+        _TokenGuardInterceptor(cacheOptions == null ? null : slot),
         if (cacheOptions != null) DioCacheInterceptor(options: cacheOptions),
         ApiAvailableInterceptor(),
         if (kDebugMode) ...[
@@ -120,6 +138,23 @@ class DioFactory {
       ..httpClientAdapter = AppHttpClientAdapter();
   }
 }
+/// Cancels a request that [TokenGuard] refuses, before any other interceptor.
+class _TokenGuardInterceptor extends Interceptor {
+  const _TokenGuardInterceptor(this.cacheSlot);
+
+  final String? cacheSlot;
+
+  @override
+  void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
+    final refusal = TokenGuard.refusal(options, cacheSlot: cacheSlot);
+    if (refusal != null) {
+      handler.reject(refusal);
+      return;
+    }
+    handler.next(options);
+  }
+}
+
 class _InstanceLogInterceptor extends Interceptor {
   const _InstanceLogInterceptor(this.key);
 

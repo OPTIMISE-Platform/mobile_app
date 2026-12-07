@@ -17,7 +17,6 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
-import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/shared/dio_status.dart';
 import 'package:logger/logger.dart';
 import 'package:mobile_app/models/notification.dart' as app;
@@ -35,7 +34,7 @@ class NotificationsService {
     printer: SimplePrinter(),
   );
 
-  static final baseUrl =
+  static String get baseUrl =>
       '${Settings.getApiUrl() ?? 'localhost'}/notifications-v2/notifications';
 
   static Future<app.NotificationResponse?> getNotifications(
@@ -105,10 +104,8 @@ class NotificationsService {
   /// stored — entries deleted on the backend disappear here too.
   static Future<void> persist(
       List<app.Notification> notifications, int epoch) async {
-    final db = isar;
-    if (db == null) return;
     try {
-      await AccountEpoch.writeIfCurrent(db, epoch, () async {
+      await AccountDb.writeIfCurrent(epoch, (db) async {
         await db.notifications.clear();
         await db.notifications.putAll(notifications);
       });
@@ -132,12 +129,11 @@ class NotificationsService {
     }
   }
 
-  /// Drops [ids] from the persisted set after they were deleted on the backend.
-  static Future<void> removePersisted(List<String> ids) async {
-    final db = isar;
-    if (db == null) return;
+  /// Drops [ids] from the persisted set after they were deleted on the
+  /// backend, unless the account changed since [epoch].
+  static Future<void> removePersisted(List<String> ids, int epoch) async {
     try {
-      await db.writeTxn(() =>
+      await AccountDb.writeIfCurrent(epoch, (db) =>
           db.notifications.deleteAll(ids.map(fastHash).toList(growable: false)));
     } catch (e) {
       _logger.w("Could not remove persisted notifications: $e");

@@ -51,10 +51,9 @@ class _FakePathProviderPlatform extends PathProviderPlatform {
   Future<List<String>?> getExternalCachePaths() async => [_root];
 }
 
-/// Opens a fresh Isar instance for [schemas] in a temp directory and makes it
-/// the app's global [isar]. Tests calling this carry the `isar` tag, see
-/// dart_test.yaml: the core binary needs glibc 2.38.
-Future<Isar> openTestIsar(List<CollectionSchema<dynamic>> schemas) async {
+/// Loads the Isar core binary, downloading it once. Tests calling this carry
+/// the `isar` tag, see dart_test.yaml: the core binary needs glibc 2.38.
+Future<void> initTestIsarCore() async {
   // Under .dart_tool rather than next to the test script, where the default
   // download lands - that is the repository root.
   final library = File('.dart_tool/isar/libisar-${Isar.version}.so');
@@ -82,11 +81,18 @@ Future<Isar> openTestIsar(List<CollectionSchema<dynamic>> schemas) async {
     }
     download.renameSync(library.path);
   }
+}
+
+/// Opens a fresh Isar instance for [schemas] in a temp directory and makes it
+/// the app's active database ([app_isar.isar]) on the legacy slot. Tests
+/// calling this carry the `isar` tag.
+Future<Isar> openTestIsar(List<CollectionSchema<dynamic>> schemas) async {
+  await initTestIsarCore();
   final db = await Isar.open(
     schemas,
     directory: Directory.systemTemp.createTempSync('mobile_app_isar').path,
     name: 'test${DateTime.now().microsecondsSinceEpoch}',
   );
-  app_isar.isar = db;
+  app_isar.AccountDb.useForTest(db);
   return db;
 }

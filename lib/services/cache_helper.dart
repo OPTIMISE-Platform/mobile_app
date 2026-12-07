@@ -30,6 +30,7 @@ import 'package:mobile_app/models/device_search_filter.dart';
 import 'package:mobile_app/models/location.dart';
 import 'package:mobile_app/models/network.dart';
 import 'package:mobile_app/models/notification.dart';
+import 'package:mobile_app/services/account_registry.dart';
 import 'package:mobile_app/services/aspects.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/characteristics.dart';
@@ -92,14 +93,24 @@ class CacheHelper {
     return await getApplicationDocumentsDirectory();
   }
 
+  /// The HTTP cache of [slot]. Hive finds an open box by its name alone, so
+  /// each slot has a box name of its own besides its directory.
+  static Future<HiveCacheStore> httpCacheStore(String slot) async =>
+      HiveCacheStore(
+          await getCacheFile(customSuffix: AccountSlots.httpCacheSuffix(slot)),
+          hiveBoxName: AccountSlots.httpCacheBox(slot));
+
   /// [keepMetadata] spares the metadata byte cache, for a caller that fetches
-  /// it fresh right after and needs the stored copies if that fails.
-  static Future<void> clearCache({bool keepMetadata = false}) async {
-    final cacheFile = (await getCacheFile());
-    await HiveCacheStore(cacheFile).clean();
+  /// it fresh right after and needs the stored copies if that fails. Clears
+  /// the caches of [slot] and [db], by default those in use at the call.
+  static Future<void> clearCache(
+      {bool keepMetadata = false, String? slot, Isar? db}) async {
+    final target = db ?? isar;
+    final of = slot ?? Settings.activeSlot();
+    if (of != null) await (await httpCacheStore(of)).clean();
     // The metadata byte cache lives in Isar, not Hive — without this the
     // metadata services keep serving their cached bytes.
-    if (!keepMetadata) await MetadataCache.clear();
+    if (!keepMetadata && target != null) await MetadataCache.clear(target);
     // Deliberately NOT cleared here: the Isar entity collections. They leak
     // the previous account's devices to the next account until the next
     // refresh, but wiping them here kills the offline cache on any transient
@@ -110,24 +121,30 @@ class CacheHelper {
     // rows.
   }
 
-  /// Switches the app to [account]: records the wipe as pending, moves the
-  /// epoch, writes the new account key, resets the state in memory as a
-  /// logout does and wipes what the previous account left on disk, including
-  /// the entity collections that [clearCache] deliberately spares. Each step
-  /// runs even when one before it failed; failures are logged.
+  /// Hands [slot], by default the one in use, to [account]: records the wipe as pending,
+  /// moves the epoch, writes the new account key on that slot, resets the
+  /// state in memory as a logout does and wipes what the previous holder left
+  /// in the slot, including the entity collections that [clearCache]
+  /// deliberately spares. Each step runs even when one before it failed;
+  /// failures are logged.
   ///
-  /// Only called when a different account has actually been observed signing
-  /// in (see Auth), never on logout and never on a transient NotLoggedIn: those
-  /// are the cases where the cache is the offline copy the user still needs.
-  static Future<void> switchAccount(String account) async {
+  /// Only for credentials stored on a slot that name another account than its
+  /// entry, as a kill left them in a version from before slots (see Auth). A
+  /// switch between signed-in accounts keeps every database instead.
+  /// [wipe] false leaves the wipe to [retryPendingAccountWipe], for a caller
+  /// that holds a lock the wipe must not wait for.
+  static Future<void> switchAccount(String account,
+      {String? username, String? slot, bool wipe = true}) async {
+    final target = slot ?? Settings.activeSlot();
     // First: what does not complete runs at the next sign-in or start, also
     // after a kill before the reset below queues the token deletion.
-    await _logged(() => Settings.setAccountWipePending(true));
+    await _logged(() => Settings.setAccountWipePending(true, slot: target));
     await _logged(() => Settings.setFcmTokenDeletionPending(true));
     // The key right after the epoch, with no await between: everything that
     // reads it, and the tabs that remount on the epoch, see the new account.
     AccountEpoch.advance();
-    await _logged(() => Settings.setAccount(account));
+    await _logged(
+        () => Settings.setAccount(account, username: username, slot: target));
     // After the key, not before: a view that remounts on the epoch and watches
     // while the key is still being written would read the old account and
     // open its connection with the old certificate. Called here, that
@@ -138,15 +155,17 @@ class CacheHelper {
     afterAccountKeyForTest?.call();
     await AppState().onLogout();
     AppState().notifyListeners();
-    await _logged(_wipeAccountData);
+    if (wipe) await _logged(_wipeAccountData);
   }
 
   /// Retries the wipe of a switch that did not complete. Leaves the session
   /// alone: what it drops of the signed-in account the next refresh refills,
-  /// and a refresh running across it stays due.
-  static Future<void> retryPendingAccountWipe() async {
+  /// and a refresh running across it stays due. [rowsWiped] is called once
+  /// the cache and the rows are gone, before the live certificates.
+  static Future<void> retryPendingAccountWipe(
+      {void Function()? rowsWiped}) async {
     if (!Settings.getAccountWipePending()) return;
-    await _logged(_wipeAccountData);
+    await _logged(() => _wipeAccountData(rowsWiped: rowsWiped));
   }
 
   static Future<void> _logged(Future<void> Function() step) async {
@@ -159,7 +178,12 @@ class CacheHelper {
 
   /// Each part runs whatever the others do; the flag is cleared only when all
   /// of them succeeded.
-  static Future<void> _wipeAccountData() async {
+  static Future<void> _wipeAccountData({void Function()? rowsWiped}) async {
+    // What this wipe drops belongs to the account in use at its start, also
+    // when the database is swapped while it runs.
+    final db = isar;
+    final slot = Settings.activeSlot();
+    if (slot == null) return;
     var complete = true;
     Future<void> part(Future<void> Function() step) async {
       try {
@@ -172,31 +196,40 @@ class CacheHelper {
 
     await part(() async {
       beforeAccountWipeForTest?.call();
-      await clearCache();
+      await clearCache(slot: slot, db: db, keepMetadata: db == null);
     });
-    if (isar != null) {
-      await part(() => isar!.writeTxn(() async {
-            // Inside the transaction: a refresh writing or checking after it
-            // sees it.
-            _entityWipes++;
-            await isar!.deviceInstances.clear();
-            await isar!.deviceGroups.clear();
-            await isar!.networks.clear();
-            await isar!.locations.clear();
-            // The offline fallback of the notification list reads these, so
-            // the next account would be shown the previous one's.
-            await isar!.notifications.clear();
-          }));
+    if (db != null) {
+      await part(() async {
+        final wiped = await AccountDb.writeTo(db, () async {
+          // Inside the transaction: a refresh writing or checking after it
+          // sees it.
+          _entityWipes++;
+          await db.deviceInstances.clear();
+          await db.deviceGroups.clear();
+          await db.networks.clear();
+          await db.locations.clear();
+          // The offline fallback of the notification list reads these, so
+          // the next account would be shown the previous one's.
+          await db.notifications.clear();
+        });
+        if (!wiped) throw StateError("The database was closed before the wipe");
+      });
     }
     // After the rows, so a refresh that marked itself before they went is
     // due again. Without it the emptied cache counts as refreshed today and
     // the next refill waits up to a day - three services read their (now
     // empty) collection as the answer rather than as a cache miss.
-    await part(Settings.clearCacheUpdated);
+    await part(() => Settings.clearCacheUpdated(slot: slot));
+    // The certificates' lock may be held by a caller of Auth.getHeaders, which
+    // a start must not wait for.
+    rowsWiped?.call();
     // The live client key and certificate of the account that was left. The
-    // wipe does not know it, so every account but the signed-in one goes.
-    await part(() => ClientCertificates.forgetAllBut(Settings.getAccount()));
-    if (complete) await part(() => Settings.setAccountWipePending(false));
+    // wipe does not know it, so every account but the known ones goes.
+    await part(() => ClientCertificates.forgetAllBut(Settings.getAccount(),
+        alsoKeep: AccountRegistry.entries.keys));
+    if (complete) {
+      await part(() => Settings.setAccountWipePending(false, slot: slot));
+    }
   }
 
   /// Called before the cache clear of an account change's wipe; throwing from
@@ -215,18 +248,12 @@ class CacheHelper {
   static bool _current(int epoch, int wipes) =>
       epoch == AccountEpoch.current && wipes == _entityWipes;
 
-  /// [AccountEpoch.writeIfCurrent], also skipped after a wipe; checked inside
+  /// [AccountDb.writeIfCurrent], also skipped after a wipe; checked inside
   /// the transaction, so a wipe queued after it always runs after the check.
   static Future<bool> _writeIfCurrent(
-      int epoch, int wipes, Future<void> Function() write) async {
-    var written = false;
-    await AccountEpoch.writeIfCurrent(isar!, epoch, () async {
-      if (wipes != _entityWipes) return;
-      await write();
-      written = true;
-    });
-    return written;
-  }
+          int epoch, int wipes, Future<void> Function(Isar db) write) =>
+      AccountDb.writeIfCurrent(epoch, write,
+          stillValid: () => wipes == _entityWipes);
 
   /// [onProgress] reports the fraction of completed refresh tasks (0..1),
   /// one step per finished endpoint.
@@ -319,7 +346,27 @@ class CacheHelper {
       } else {
         _refreshesRunning[cache] = left;
       }
+      _checkIdle();
     }
+  }
+
+  static Completer<void>? _idle;
+
+  static bool get _refreshing =>
+      _refreshesRunning.isNotEmpty || _deviceRun != null;
+
+  /// Completes once no entity refresh runs, for the close of a database the
+  /// app no longer uses.
+  static Future<void> whenIdle() {
+    if (!_refreshing) return Future.value();
+    return (_idle ??= Completer<void>()).future;
+  }
+
+  static void _checkIdle() {
+    if (_refreshing) return;
+    final idle = _idle;
+    _idle = null;
+    idle?.complete();
   }
 
   /// Whether a collection refreshed at [refreshedAt] needs a refresh now: never
@@ -398,6 +445,7 @@ class CacheHelper {
     _deviceRun = run;
     run.done = _refreshDevices(quiet: quiet, run: run).whenComplete(() {
       if (identical(_deviceRun, run)) _deviceRun = null;
+      _checkIdle();
     });
     return run.done;
   }
@@ -405,6 +453,8 @@ class CacheHelper {
   static Future<bool> _refreshDevices(
       {required bool quiet, _DeviceRefreshRun? run}) async {
     final epoch = AccountEpoch.current;
+    final slot = Settings.activeSlot();
+    if (slot == null) return false;
     final wipes = _entityWipes;
     var allDevicesLoaded = false;
     const limit = 5000;
@@ -445,10 +495,10 @@ class CacheHelper {
             ? i + chunkSize
             : newDevices.length;
         final chunk = newDevices.sublist(i, end);
-        if (!await _writeIfCurrent(epoch, wipes, () async {
+        if (!await _writeIfCurrent(epoch, wipes, (db) async {
           // The flags from fetch time are seconds old by now.
-          await DevicesService.applyFavoriteMirror(chunk);
-          await isar!.deviceInstances.putAll(chunk);
+          await DevicesService.applyFavoriteMirror(chunk, db: db);
+          await db.deviceInstances.putAll(chunk);
         })) {
           return false;
         }
@@ -456,10 +506,10 @@ class CacheHelper {
         if (afterChunk != null) await afterChunk();
       }
       final fetched = {for (final d in newDevices) d.isarId};
-      if (!await _writeIfCurrent(epoch, wipes, () async {
+      if (!await _writeIfCurrent(epoch, wipes, (db) async {
         final stored =
-            await isar!.deviceInstances.where().isarIdProperty().findAll();
-        await isar!.deviceInstances
+            await db.deviceInstances.where().isarIdProperty().findAll();
+        await db.deviceInstances
             .deleteAll(stored.where((id) => !fetched.contains(id)).toList());
       })) {
         return false;
@@ -470,12 +520,14 @@ class CacheHelper {
     if (!_current(epoch, wipes)) return false;
     AppState().replaceDeviceIndex(newDevices);
 
-    await Settings.setCacheUpdated(_devices);
+    await Settings.setCacheUpdated(_devices, slot: slot);
     return true;
   }
 
   static Future<bool> _refreshDeviceGroups({required bool quiet}) async {
     final epoch = AccountEpoch.current;
+    final slot = Settings.activeSlot();
+    if (slot == null) return false;
     final wipes = _entityWipes;
     late final List<DeviceGroup> deviceGroups;
     try {
@@ -487,24 +539,24 @@ class CacheHelper {
     }
 
     if (isar != null &&
-        !await _writeIfCurrent(epoch, wipes, () async {
+        !await _writeIfCurrent(epoch, wipes, (db) async {
           // The images loaded meanwhile; a favorite tapped during that must
           // not be overwritten by the mirror the groups were loaded with.
-          await DeviceGroupsService.applyFavoriteMirror(deviceGroups);
-          await isar!.deviceGroups.clear();
-          await isar!.deviceGroups.putAll(deviceGroups);
+          await DeviceGroupsService.applyFavoriteMirror(deviceGroups, db: db);
+          await db.deviceGroups.clear();
+          await db.deviceGroups.putAll(deviceGroups);
         })) {
       return false;
     }
     if (!_current(epoch, wipes)) return false;
     // Before any further await, so a load in between does not flag fresh rows.
-    if (!Settings.getDeviceGroupsCachedWithAspectLists()) {
-      unawaited(Settings.setDeviceGroupsCachedWithAspectLists(true).then((_) {}, onError: (Object e, StackTrace s) {
+    if (!Settings.getDeviceGroupsCachedWithAspectLists(slot: slot)) {
+      unawaited(Settings.setDeviceGroupsCachedWithAspectLists(true, slot: slot).then((_) {}, onError: (Object e, StackTrace s) {
         ErrorReporter.log("Could not mark the device group cache as current", e, s);
       }));
     }
 
-    await Settings.setCacheUpdated(_deviceGroups);
+    await Settings.setCacheUpdated(_deviceGroups, slot: slot);
     return true;
   }
 
@@ -533,6 +585,8 @@ class CacheHelper {
       return true;
     }
     final epoch = AccountEpoch.current;
+    final slot = Settings.activeSlot();
+    if (slot == null) return false;
     final wipes = _entityWipes;
     late final List<Network> networks;
 
@@ -544,15 +598,15 @@ class CacheHelper {
     }
 
     if (isar != null &&
-        !await _writeIfCurrent(epoch, wipes, () async {
-          await isar!.networks.clear();
-          await isar!.networks.putAll(networks);
+        !await _writeIfCurrent(epoch, wipes, (db) async {
+          await db.networks.clear();
+          await db.networks.putAll(networks);
         })) {
       return false;
     }
     if (!_current(epoch, wipes)) return false;
 
-    await Settings.setCacheUpdated(_networks);
+    await Settings.setCacheUpdated(_networks, slot: slot);
     return true;
   }
 
@@ -561,6 +615,8 @@ class CacheHelper {
       return true;
     }
     final epoch = AccountEpoch.current;
+    final slot = Settings.activeSlot();
+    if (slot == null) return false;
     final wipes = _entityWipes;
     late final List<Location> locations;
 
@@ -573,15 +629,15 @@ class CacheHelper {
     }
 
     if (isar != null &&
-        !await _writeIfCurrent(epoch, wipes, () async {
-          await isar!.locations.clear();
-          await isar!.locations.putAll(locations);
+        !await _writeIfCurrent(epoch, wipes, (db) async {
+          await db.locations.clear();
+          await db.locations.putAll(locations);
         })) {
       return false;
     }
     if (!_current(epoch, wipes)) return false;
 
-    await Settings.setCacheUpdated(_locations);
+    await Settings.setCacheUpdated(_locations, slot: slot);
     return true;
   }
 }

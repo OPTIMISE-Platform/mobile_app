@@ -258,7 +258,7 @@ class LiveConnection {
   }
 }
 
-/// Host and port of `LIVE_MQTT_URL` (`ssl://host:port`); null when [url] is
+/// Host and port of a platform's live broker (`ssl://host:port`); null when [url] is
 /// empty or not of that form.
 ({String host, int port})? parseLiveMqttUrl(String? url) {
   if (url == null || url.trim().isEmpty) return null;

@@ -17,13 +17,14 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/settings.dart';
+import 'package:mobile_app/shared/isar.dart';
 
 import 'fake_auth_server.dart';
 import 'golden_helper.dart';
@@ -47,7 +48,9 @@ void main() {
   late SecureStore store;
   late List<DeviceCode> codes;
 
-  String? storedToken() => store.stored?.accessToken;
+  // Of the account in use: a code login of another one stores on its slot.
+  String? storedToken() =>
+      store.storedIn(Settings.activeSlot()!)?.accessToken;
 
   Future<bool> codeLogin() => Auth().loginWithCode(codes.add);
 
@@ -67,7 +70,11 @@ void main() {
 
   setUpAll(() async {
     await setUpGoldenEnvironment();
+    // A code login of another account switches to it, without Isar here.
+    AccountDb.skipDatabasesForTest = true;
   });
+
+  tearDownAll(() => AccountDb.skipDatabasesForTest = false);
 
   setUp(() async {
     codes = [];
@@ -111,7 +118,7 @@ void main() {
         isNot(contains("authorization")),
         reason: "a public client, without a secret");
     expect(device.bodyFields, {
-      "client_id": dotenv.env["KEYCLOAK_CLIENTID"],
+      "client_id": PlatformConfig.optimise.clientId,
       "scope": "offline_access openid profile email",
     });
     expect(server.polls.map((p) => p.$1), [
@@ -119,12 +126,12 @@ void main() {
         {
           "grant_type": FakeAuthServer.deviceCodeGrant,
           "device_code": "device-1",
-          "client_id": dotenv.env["KEYCLOAK_CLIENTID"],
+          "client_id": PlatformConfig.optimise.clientId,
         }
     ]);
     expect(Auth().loggedIn, isTrue);
     expect(storedToken(), "by-code");
-    final stored = store.stored!;
+    final stored = store.storedIn(Settings.activeSlot()!)!;
     expect(stored.refreshToken, "refresh-by-code");
     expect(stored.tokenEndpoint, tokenEndpoint);
     expect(stored.scopes, ["openid", "offline_access", "profile", "email"]);

@@ -32,7 +32,7 @@ class SmartServiceService {
 
   static late Dio _dio;
 
-  static String baseUrl =
+  static String get baseUrl =>
       '${Settings.getApiUrl() ?? 'localhost'}/smart-services/repository';
 
   static initOptions() async {

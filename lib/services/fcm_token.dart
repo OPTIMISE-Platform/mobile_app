@@ -28,7 +28,7 @@ class FcmTokenService {
     printer: SimplePrinter(),
   );
 
-  static final baseUrl = '${Settings.getApiUrl() ?? 'localhost'}/notifications-v2/fcm-tokens';
+  static String get baseUrl => '${Settings.getApiUrl() ?? 'localhost'}/notifications-v2/fcm-tokens';
 
   /// Stands in for [url] wherever the address is logged or reported: the real
   /// one carries the token in its path, and the diagnostics dump is shareable.

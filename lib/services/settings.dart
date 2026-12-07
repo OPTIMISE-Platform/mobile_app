@@ -18,10 +18,12 @@ import 'dart:convert';
 
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:hive/hive.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/exceptions/settings_exception.dart';
 import 'package:mobile_app/models/sensor_pin.dart';
 import 'package:mobile_app/models/sensor_tab.dart';
 import 'package:mobile_app/models/smart_service.dart';
+import 'package:mobile_app/services/account_registry.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
 import 'package:mobile_app/shared/value_change_style.dart';
 import 'package:path_provider/path_provider.dart';
@@ -76,6 +78,11 @@ class Settings {
   static const _keycloakRedirectKey = "keycloak_redirect";
   static const _apiUrlKey = "api_url";
 
+  /// The platform shown on the login screen. An earlier version kept the
+  /// choice under the legacy key.
+  static const _loginPlatformKey = "login_platform";
+  static const _legacyPlatformKey = "platform";
+
   static const _localModeKey = "local_mode";
 
   static const _filterModeKey = "filter_mode";
@@ -95,7 +102,6 @@ class Settings {
   static const _fcmTokenDeletionPendingKey = "fcm_token_deletion_pending";
 
   static const _credentialsStoredKey = "auth_credentials_stored";
-  static const _signedOutKey = "auth_signed_out";
 
   static const _secureStorageCheckStoredKey = "secure_storage_check_stored";
   static const _secureStorageCheckFailuresKey = "secure_storage_check_failures";
@@ -121,8 +127,31 @@ class Settings {
       _marks = await Hive.openBox<String>(_secureStorageMarksBoxName);
 
       _setDefaults();
+      await _migrate();
 
       isInitialized = true;
+    }
+  }
+
+  /// Records the slots of an installation from before them and renames the
+  /// login platform's key. Never throws: a failed write is retried at the
+  /// next start, and the reads fall back to what the account key tells.
+  static Future<void> _migrate() async {
+    try {
+      await AccountRegistry.init(_box!, activeAccount: _box!.get(_accountKey));
+    } catch (e, s) {
+      ErrorReporter.log('Could not record the account slots', e, s);
+    }
+    try {
+      final legacy = _box!.get(_legacyPlatformKey);
+      if (legacy == null) return;
+      if (!_box!.containsKey(_loginPlatformKey)) {
+        await _box!.put(_loginPlatformKey, legacy);
+      }
+      await _box!.delete(_legacyPlatformKey);
+      await _box!.flush();
+    } catch (e, s) {
+      ErrorReporter.log('Could not move the login platform', e, s);
     }
   }
 
@@ -145,6 +174,8 @@ class Settings {
       _box = null;
       await _marks?.close();
       _marks = null;
+      AccountRegistry.close();
+      _followed = null;
       _currentThemeValue = "";
       _currentThemeColorValue = "";
       _currentDisplayedFractionDigits = 0;
@@ -403,73 +434,159 @@ class Settings {
     return await Future.wait(futures).then((value) => _box?.flush());
   }
 
-  static Future<void> setCacheUpdated(String cache) {
+  /// The slot of the account in use, whose database the keys below describe
+  /// unless a caller names another. The legacy slot while no registry was
+  /// ever written, or it cannot be read; null for an account without an
+  /// entry otherwise, as after its logout: the legacy database may belong to
+  /// another account then, or be deleted.
+  static String? activeSlot() {
     checkInit();
-    return _box!.put(_cacheUpdatedAtPrefix + cache, DateTime.now().millisecondsSinceEpoch.toString());
+    final followed = _followed;
+    if (followed != null) return followed.slot;
+    final entry = AccountRegistry.entryOf(getAccount());
+    if (entry != null) return entry.slot;
+    if (!AccountRegistry.exists || !AccountRegistry.readable) {
+      return AccountSlots.legacy;
+    }
+    return null;
   }
 
-  static DateTime? getCacheUpdated(String cache) {
+  /// Null without a slot: reads give the default, writes do nothing.
+  static String? _slotKey(String base, String? slot) {
+    final of = slot ?? activeSlot();
+    return of == null ? null : AccountSlots.keyOf(base, of);
+  }
+
+  static Future<void> setCacheUpdated(String cache, {String? slot}) async {
+    checkInit();
+    final key = _slotKey(_cacheUpdatedAtPrefix + cache, slot);
+    if (key == null) return;
+    await _box!.put(key, DateTime.now().millisecondsSinceEpoch.toString());
+  }
+
+  static DateTime? getCacheUpdated(String cache, {String? slot}) {
     // return DateTime.fromMillisecondsSinceEpoch(0); // TODO debug ONLY
     checkInit();
-    final ms = _box!.get(_cacheUpdatedAtPrefix + cache);
+    final key = _slotKey(_cacheUpdatedAtPrefix + cache, slot);
+    final ms = key == null ? null : _box!.get(key);
     if (ms == null) {
       return null;
     }
     return DateTime.fromMillisecondsSinceEpoch(int.parse(ms));
   }
 
-  /// Forgets when each cache was last refreshed, so the next
+  /// Forgets when each cache of the slot was last refreshed, so the next
   /// [CacheHelper.scheduleCacheUpdates] refills immediately instead of treating
-  /// an emptied cache as up to a day fresh.
-  static Future<void> clearCacheUpdated() async {
+  /// an emptied cache as up to a day fresh. Other slots keep theirs.
+  static Future<void> clearCacheUpdated({String? slot}) async {
     checkInit();
+    final of = slot ?? activeSlot();
+    if (of == null) return;
     final keys = _box!.keys
-        .where((e) => (e as String).startsWith(_cacheUpdatedAtPrefix))
+        .cast<String>()
+        .where((e) =>
+            e.startsWith(_cacheUpdatedAtPrefix) &&
+            AccountSlots.slotOfKey(e) == of)
         .toList();
     await Future.wait(keys.map((e) => _box!.delete(e)));
     await _box?.flush();
   }
 
-  static String? getKeycloakUrl() {
+  /// The platform of the account in use, from its registry entry, else from
+  /// its key; null without an account.
+  static PlatformConfig? getPlatform() {
     checkInit();
-    return _box!.get(_keycloakUrlKey) ?? dotenv.env["KEYCLOAK_URL"];
+    final followed = _followed;
+    if (followed != null) return followed.platform;
+    final account = getAccount();
+    if (account == null) return null;
+    return AccountRegistry.entryOf(account)?.platform ??
+        PlatformConfig.ofAccountKey(account);
   }
 
-  static Future<void> setKeycloakUrl(String? value) {
+  /// The platform shown on the login screen: the one chosen there, else that
+  /// of the account in use; null before both.
+  static PlatformConfig? getLoginPlatform() {
     checkInit();
-    if (value == null) {
-      return _box!.delete(_keycloakUrlKey);
-    } else {
-      return _box!.put(_keycloakUrlKey, value);
-    }
+    return PlatformConfig.byId(_box!.get(_loginPlatformKey)) ?? getPlatform();
   }
 
-  static String? getKeycloakRedirect() {
+  /// Reads back at once, before the write completed.
+  static Future<void> setLoginPlatform(PlatformConfig platform) async {
     checkInit();
-    return _box!.get(_keycloakRedirectKey) ?? dotenv.env["KEYCLOAK_REDIRECT"];
+    await _box!.put(_loginPlatformKey, platform.id);
+    await _box!.flush();
   }
 
-  static Future<void> setKeycloakRedirect(String? value) {
-    checkInit();
-    if (value == null) {
-      return _box!.delete(_keycloakRedirectKey);
-    } else {
-      return _box!.put(_keycloakRedirectKey, value);
-    }
+  /// The value [getAccount] holds for the user [sub] of the login platform.
+  static String accountKeyOf(String sub) =>
+      (getLoginPlatform() ?? PlatformConfig.optimise).accountKey(sub);
+
+  /// The platform the server settings address when the caller names none.
+  static PlatformConfig? _addressedPlatform() =>
+      getPlatform() ?? getLoginPlatform();
+
+  /// An override of [platform]'s server under `<base>@<platform id>`. On
+  /// optimise the unsuffixed value of an earlier version still counts.
+  static String? _serverOverride(String base, PlatformConfig platform) =>
+      _box!.get('$base@${platform.id}') ??
+      (platform.id == PlatformConfig.optimise.id ? _box!.get(base) : null);
+
+  /// Without a platform named or in use, the override is optimise's. Every
+  /// write starts before the first await, so the value reads back at once.
+  static Future<void> _setServerOverride(
+      String base, String? value, PlatformConfig? platform) async {
+    final target =
+        platform ?? _addressedPlatform() ?? PlatformConfig.optimise;
+    final key = '$base@${target.id}';
+    await Future.wait([
+      value == null ? _box!.delete(key) : _box!.put(key, value),
+      // Would otherwise come back once the suffixed value is reset.
+      if (target.id == PlatformConfig.optimise.id) _box!.delete(base),
+    ]);
   }
 
-  static String? getApiUrl() {
+  /// The auth server of [platform], by default of the platform in use.
+  static String? getKeycloakUrl([PlatformConfig? platform]) {
     checkInit();
-    return _box!.get(_apiUrlKey) ?? dotenv.env["API_URL"];
+    final followed = _followedOn(platform);
+    if (followed?.keycloakUrl != null) return followed!.keycloakUrl;
+    final target = platform ?? _addressedPlatform();
+    if (target == null) return null;
+    return _serverOverride(_keycloakUrlKey, target) ?? target.keycloakUrl;
   }
 
-  static Future<void> setApiUrl(String? value) {
+  static Future<void> setKeycloakUrl(String? value, [PlatformConfig? platform]) {
     checkInit();
-    if (value == null) {
-      return _box!.delete(_apiUrlKey);
-    } else {
-      return _box!.put(_apiUrlKey, value);
-    }
+    return _setServerOverride(_keycloakUrlKey, value, platform);
+  }
+
+  static String? getKeycloakRedirect([PlatformConfig? platform]) {
+    checkInit();
+    final target = platform ?? _addressedPlatform();
+    return (target == null ? null : _serverOverride(_keycloakRedirectKey, target)) ??
+        dotenv.env["KEYCLOAK_REDIRECT"];
+  }
+
+  static Future<void> setKeycloakRedirect(String? value,
+      [PlatformConfig? platform]) {
+    checkInit();
+    return _setServerOverride(_keycloakRedirectKey, value, platform);
+  }
+
+  /// The API of [platform], by default of the platform in use.
+  static String? getApiUrl([PlatformConfig? platform]) {
+    checkInit();
+    final followed = _followedOn(platform);
+    if (followed?.apiUrl != null) return followed!.apiUrl;
+    final target = platform ?? _addressedPlatform();
+    if (target == null) return null;
+    return _serverOverride(_apiUrlKey, target) ?? target.apiUrl;
+  }
+
+  static Future<void> setApiUrl(String? value, [PlatformConfig? platform]) {
+    checkInit();
+    return _setServerOverride(_apiUrlKey, value, platform);
   }
 
   static bool getLocalMode() {
@@ -502,18 +619,184 @@ class Settings {
     return _box!.put(_preReleaseModeKey, value.toString());
   }
 
-  /// The `sub` of the account currently signed in, remembered by [Auth] so it
-  /// is available synchronously and without a client (offline start). Never
-  /// cleared on logout: the favorites below are keyed by it and must survive
-  /// until the same account returns.
+  /// The key of the account currently signed in ([accountKeyOf] its `sub`),
+  /// remembered by [Auth] so it is available synchronously and without a
+  /// client (offline start). Never cleared on logout: the favorites below are
+  /// keyed by it and must survive until the same account returns.
   static String? getAccount() {
     checkInit();
+    final followed = _followed;
+    if (followed != null) return followed.account;
     return _box!.get(_accountKey);
   }
 
-  static Future<void> setAccount(String value) {
+  /// Set in the engine of the Android device controls, whose settings are a
+  /// stale copy: the account, slot, platform and servers the app signalled
+  /// stand in for what that copy names.
+  static SlotSignal? _followed;
+
+  /// Makes [signal] the account in use of this engine's settings, or ends
+  /// that for null. From then on the account records and the marks of the
+  /// secure storage are not written here; the app's engine owns them.
+  static void followSignal(SlotSignal? signal) => _followed = signal;
+
+  static SlotSignal? get followed => _followed;
+
+  /// The followed signal when it is about [platform], or about the platform
+  /// in use for null.
+  static SlotSignal? _followedOn(PlatformConfig? platform) {
+    final followed = _followed;
+    if (followed == null) return null;
+    return platform == null || platform.id == followed.platformId
+        ? followed
+        : null;
+  }
+
+  /// What the signal for [slot] tells the device controls: the account whose
+  /// entry holds it, with its platform and that platform's servers as they
+  /// are now.
+  static SlotSignal signalOf(String slot) {
+    if (!isInitialized) return SlotSignal(slot);
+    final account = AccountRegistry.keyOfSlot(slot);
+    final platform = account == null
+        ? null
+        : AccountRegistry.entryOf(account)?.platform ??
+            PlatformConfig.ofAccountKey(account);
+    return SlotSignal(slot,
+        account: account,
+        platformId: platform?.id,
+        apiUrl: platform == null ? null : getApiUrl(platform),
+        keycloakUrl: platform == null ? null : getKeycloakUrl(platform));
+  }
+
+  /// Account records and secure-storage marks are written by the app's
+  /// engine only: another engine's copy of a box writes at stale offsets.
+  static void _checkOwnsAccounts() {
+    if (_followed != null) {
+      throw StateError('The device controls do not write account records');
+    }
+  }
+
+  /// Writes the key together with the account's registry entry, in one Hive
+  /// write that reads back at once. [username] null keeps the known one.
+  /// [slot] puts the account on that slot, dropping whoever held it; without
+  /// it the account keeps its own or gets a new one (see
+  /// [AccountRegistry.slotFor]).
+  static Future<void> setAccount(String value,
+      {String? username, String? slot}) async {
     checkInit();
-    return _box!.put(_accountKey, value).then((v) => _box?.flush());
+    _checkOwnsAccounts();
+    await _box!.putAll({
+      _accountKey: value,
+      AccountRegistry.storageKey: AccountRegistry.activation(value,
+          username: username, slot: slot, reserved: getSlotsToDelete().keys),
+    });
+    await _box?.flush();
+  }
+
+  /// Records [account] with its own slot, or a new one, without making it the
+  /// one in use, and returns the slot. Reads back at once.
+  static Future<String> registerAccount(String account,
+      {String? username}) async {
+    checkInit();
+    _checkOwnsAccounts();
+    final entries = AccountRegistry.registered(
+        AccountRegistry.entries, account,
+        username: username,
+        legacyFree: !AccountRegistry.exists,
+        reserved: getSlotsToDelete().keys);
+    await _box!.put(AccountRegistry.storageKey, AccountRegistry.encode(entries));
+    await _box!.flush();
+    return entries[account]!.slot;
+  }
+
+  static const _slotsDeletingKey = "account_slots_deleting";
+
+  /// Removes [account] from the registry and records its slot as to be
+  /// deleted, in one write that reads back at once; [account] itself stays the
+  /// key in use when it was.
+  static Future<void> forgetAccount(String account) async {
+    checkInit();
+    _checkOwnsAccounts();
+    final entry = AccountRegistry.entries[account];
+    if (entry == null) return;
+    await _box!.putAll({
+      AccountRegistry.storageKey: AccountRegistry.encode(
+          {...AccountRegistry.entries}..remove(account)),
+      _slotsDeletingKey:
+          jsonEncode({...getSlotsToDelete(), entry.slot: account}),
+    });
+    await _box!.flush();
+  }
+
+  /// Records that [account] on [slot] logged out: signed out, gone from the
+  /// registry and its slot to be deleted, in one write that reads back at
+  /// once. [account] itself stays the key in use when it was.
+  static Future<void> recordLogout(String? account, String slot) async {
+    checkInit();
+    _checkOwnsAccounts();
+    final entries = {...AccountRegistry.entries};
+    if (account != null && entries[account]?.slot == slot) {
+      entries.remove(account);
+    }
+    await _box!.putAll({
+      AccountRegistry.storageKey: AccountRegistry.encode(entries),
+      AccountSlots.signedOutMark(slot): "true",
+      _slotsDeletingKey:
+          jsonEncode({...getSlotsToDelete(), slot: account ?? ''}),
+    });
+    await _box!.flush();
+  }
+
+  /// The slots of accounts that logged out and whose data is not yet
+  /// deleted, each with the account key it held, empty when unknown.
+  static Map<String, String> getSlotsToDelete() {
+    checkInit();
+    final raw = _box!.get(_slotsDeletingKey);
+    if (raw == null) return {};
+    try {
+      final json = jsonDecode(raw);
+      if (json is! Map) return {};
+      return {
+        for (final MapEntry(:key, :value) in json.entries)
+          if (key is String && AccountSlots.isValid(key) && value is String)
+            key: value,
+      };
+    } on FormatException {
+      return {};
+    }
+  }
+
+  /// Ends the record of [slot]'s deletion and drops every key that describes
+  /// its database and session, the marks included.
+  static Future<void> slotDeleted(String slot) async {
+    checkInit();
+    _checkOwnsAccounts();
+    final remaining = getSlotsToDelete()..remove(slot);
+    bool ofSlot(dynamic k) {
+      if (k is! String) return false;
+      if (slot != AccountSlots.legacy) return k.endsWith('@$slot');
+      // The legacy names carry no suffix; only these bases describe a slot.
+      return !k.contains('@') &&
+          (k.startsWith(_cacheUpdatedAtPrefix) ||
+              const [
+                _favoritesMovedKey,
+                _deviceGroupsCachedWithAspectListsKey,
+                _accountWipePendingKey,
+                'auth_signed_out',
+                _credentialsStoredKey,
+              ].contains(k));
+    }
+
+    await _box!.deleteAll(_box!.keys.where(ofSlot).toList());
+    await _marks!.deleteAll(_marks!.keys.where(ofSlot).toList());
+    await _marks!.flush();
+    if (remaining.isEmpty) {
+      await _box!.delete(_slotsDeletingKey);
+    } else {
+      await _box!.put(_slotsDeletingKey, jsonEncode(remaining));
+    }
+    await _box!.flush();
   }
 
   /// Favorites are per installation and per account, and deliberately not part
@@ -552,38 +835,50 @@ class Settings {
 
   /// Whether the favorites stored on the cached device/group rows have been
   /// copied into the per-account lists above (see FavoritesMigration).
-  static bool getFavoritesMoved() {
+  static bool getFavoritesMoved({String? slot}) {
     checkInit();
-    return _box!.get(_favoritesMovedKey, defaultValue: "false") == "true";
+    return _getSlotFlag(_favoritesMovedKey, slot);
   }
 
-  static Future<void> setFavoritesMoved(bool value) {
+  static Future<void> setFavoritesMoved(bool value, {String? slot}) {
     checkInit();
-    return _box!.put(_favoritesMovedKey, value.toString()).then((v) => _box?.flush());
+    return _setSlotFlag(_favoritesMovedKey, value, slot);
   }
 
   /// Whether the cached device groups were fetched by a version that keeps the
   /// criteria's aspect lists; rows from an older one lack them.
-  static bool getDeviceGroupsCachedWithAspectLists() {
+  static bool getDeviceGroupsCachedWithAspectLists({String? slot}) {
     checkInit();
-    return _box!.get(_deviceGroupsCachedWithAspectListsKey, defaultValue: "false") == "true";
+    return _getSlotFlag(_deviceGroupsCachedWithAspectListsKey, slot);
   }
 
-  static Future<void> setDeviceGroupsCachedWithAspectLists(bool value) {
+  static Future<void> setDeviceGroupsCachedWithAspectLists(bool value, {String? slot}) {
     checkInit();
-    return _box!.put(_deviceGroupsCachedWithAspectListsKey, value.toString()).then((v) => _box?.flush());
+    return _setSlotFlag(_deviceGroupsCachedWithAspectListsKey, value, slot);
   }
 
   /// Set by an account switch until the previous account's cached rows are
   /// wiped; a sign-in and the app start retry the wipe while it is set.
-  static bool getAccountWipePending() {
+  static bool getAccountWipePending({String? slot}) {
     checkInit();
-    return _box!.get(_accountWipePendingKey, defaultValue: "false") == "true";
+    return _getSlotFlag(_accountWipePendingKey, slot);
   }
 
-  static Future<void> setAccountWipePending(bool value) {
+  static Future<void> setAccountWipePending(bool value, {String? slot}) {
     checkInit();
-    return _box!.put(_accountWipePendingKey, value.toString()).then((v) => _box?.flush());
+    return _setSlotFlag(_accountWipePendingKey, value, slot);
+  }
+
+  static bool _getSlotFlag(String base, String? slot) {
+    final key = _slotKey(base, slot);
+    return key != null && _box!.get(key, defaultValue: "false") == "true";
+  }
+
+  static Future<void> _setSlotFlag(String base, bool value, String? slot) async {
+    final key = _slotKey(base, slot);
+    if (key == null) return;
+    await _box!.put(key, value.toString());
+    await _box!.flush();
   }
 
   /// Set while the FCM token of a signed-out account may still exist; cleared
@@ -601,27 +896,52 @@ class Settings {
   /// Whether [Auth] has stored credentials it has not deleted since. Kept
   /// outside the secure storage, whose iOS read answers nothing instead of
   /// an error before the first unlock.
-  static bool getCredentialsStored() {
+  static bool getCredentialsStored({String? slot}) {
     checkInit();
-    return _marks!.get(_credentialsStoredKey, defaultValue: "false") == "true";
+    final of = slot ?? activeSlot();
+    return of != null &&
+        _marks!.get(AccountSlots.credentialsStoredMark(of),
+                defaultValue: "false") ==
+            "true";
   }
 
-  static Future<void> setCredentialsStored(bool value) {
+  static Future<void> setCredentialsStored(bool value, {String? slot}) async {
     checkInit();
-    return _marks!.put(_credentialsStoredKey, value.toString()).then((v) => _marks?.flush());
+    _checkOwnsAccounts();
+    final of = slot ?? activeSlot();
+    if (of == null) return;
+    await _marks!.put(AccountSlots.credentialsStoredMark(of), value.toString());
+    await _marks!.flush();
+  }
+
+  /// Drops the credentials marks of every slot, as for a secure storage that
+  /// was emptied.
+  static Future<void> clearCredentialsStored() async {
+    checkInit();
+    _checkOwnsAccounts();
+    await _marks!.deleteAll(_marks!.keys.cast<String>().where((k) =>
+        k == _credentialsStoredKey || k.startsWith('$_credentialsStoredKey@')));
+    await _marks!.flush();
   }
 
   /// Set by every logout before it deletes the credentials, cleared once a
   /// login has stored its own. Kept outside the secure storage, whose
   /// deletion can fail or report success without deleting.
-  static bool getSignedOut() {
+  static bool getSignedOut({String? slot}) {
     checkInit();
-    return _box!.get(_signedOutKey, defaultValue: "false") == "true";
+    final of = slot ?? activeSlot();
+    return of != null &&
+        _box!.get(AccountSlots.signedOutMark(of), defaultValue: "false") ==
+            "true";
   }
 
-  static Future<void> setSignedOut(bool value) {
+  static Future<void> setSignedOut(bool value, {String? slot}) async {
     checkInit();
-    return _box!.put(_signedOutKey, value.toString()).then((v) => _box?.flush());
+    _checkOwnsAccounts();
+    final of = slot ?? activeSlot();
+    if (of == null) return;
+    await _box!.put(AccountSlots.signedOutMark(of), value.toString());
+    await _box!.flush();
   }
 
   /// Whether the entry the secure-storage check of `AppInitializer` reads was
@@ -674,10 +994,13 @@ class Settings {
     await _box!.flush();
   }
 
-  /// Drops every mark of the secure storage, as for a file that is not there.
+  /// Drops every mark of the secure storage, as for a file that is not there,
+  /// the credentials marks of every slot included.
   static Future<void> clearSecureStorageMarks() async {
     checkInit();
-    await _marks!.deleteAll(_secureStorageMarkKeys);
+    final slotMarks = _marks!.keys.cast<String>().where(
+        (k) => k.startsWith('$_credentialsStoredKey@'));
+    await _marks!.deleteAll([..._secureStorageMarkKeys, ...slotMarks]);
     await _marks!.flush();
   }
 }

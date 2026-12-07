@@ -25,6 +25,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/app_initializer.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/mixins/notification_mixin.dart';
 import 'package:mobile_app/models/notification.dart' as app;
 import 'package:mobile_app/models/device_class.dart';
@@ -39,6 +40,7 @@ import 'package:mobile_app/services/mgw/storage.dart';
 import 'package:hive/hive.dart';
 import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/shared/account_epoch.dart';
+import 'package:mobile_app/shared/isar.dart';
 
 import 'fake_auth_server.dart';
 import 'fake_backend.dart';
@@ -238,6 +240,8 @@ void main() {
     backend = FakeBackend();
     serveGoldenBackend(backend);
     await Settings.clear();
+    // A refresh goes only to the auth server of the platform, here the fake.
+    await pinTestServers();
     await Settings.setAccount("a");
     Auth.serverAvailableOverride = () async => false;
     messaging
@@ -469,6 +473,26 @@ void main() {
       }
     });
 
+    test("recording the sub again keys it by the platform of the session's "
+        "account, not by a login choice changed since", () async {
+      var wipes = 0;
+      CacheHelper.beforeAccountWipeForTest = () => wipes++;
+      final epoch = AccountEpoch.current;
+
+      await Auth().rememberAccountForTest("a");
+      expect(Settings.getAccount(), "a");
+      expect(AccountEpoch.current, epoch);
+      expect(wipes, 0);
+
+      // The same sub on another platform signs in as its own session, which
+      // the add-account tests in auth_accounts_test cover.
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      await Auth().rememberAccountForTest("a");
+      expect(Settings.getAccount(), "a");
+      expect(AccountEpoch.current, epoch);
+      expect(wipes, 0);
+    });
+
     test("the switch writes the new key before it wipes, and records the "
         "token deletion before it resets", () async {
       String? keyAtWipe;
@@ -489,7 +513,7 @@ void main() {
       await Settings.setAccountWipePending(true);
       await Settings.setCacheUpdated("devices");
 
-      await AppInitializer.openCache(() async => null);
+      await AppInitializer.openCache(() async => AccountDb.useForTest(null));
 
       expect(Settings.getAccountWipePending(), isFalse);
       expect(Settings.getCacheUpdated("devices"), isNull);
@@ -835,6 +859,19 @@ void main() {
     test("a message for another account is dropped", () async {
       await NotificationMixin.queueRemoteMessage(_update("n-a", "a"));
       await NotificationMixin.queueRemoteMessage(_update("n-b", "b"));
+
+      await AppState().handleQueuedMessages();
+
+      expect(AppState().notifications.map((n) => n.id), ["n-a"]);
+    });
+
+    test("on another platform a message is compared by the account key its "
+        "sub has there", () async {
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      await Settings.setAccount(Settings.accountKeyOf("a"));
+      await NotificationMixin.queueRemoteMessage(_update("n-a", "a"));
+      await NotificationMixin.queueRemoteMessage(_update("n-b", "b"));
+      await NotificationMixin.queueRemoteMessage(_update("n-key", "smartador:a"));
 
       await AppState().handleQueuedMessages();
 

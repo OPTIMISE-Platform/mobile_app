@@ -317,11 +317,12 @@ mixin NotificationMixin on ChangeNotifier {
   }
 
   Future<void> deleteNotifications(List<String> ids) async {
+    final epoch = AccountEpoch.current;
     try {
       await NotificationsService.deleteNotifications(ids);
       // Drop them from the persisted set too, or the offline fallback would
       // bring them back on the next start without a reachable backend.
-      await NotificationsService.removePersisted(ids);
+      await NotificationsService.removePersisted(ids, epoch);
     } catch (e, s) {
       ErrorReporter.report('Could not delete notifications', e, s);
     }
@@ -399,9 +400,9 @@ mixin NotificationMixin on ChangeNotifier {
         app.Notification.fromJson(json.decode(data['payload'] as String));
         if (updated.isRead) Eraser.clearAppNotificationsByTag(updated.id);
         // userId is the sub the token was registered under, and the account
-        // key holds the signed-in sub: the token of an account signed out
-        // offline may still be registered to it.
-        if (updated.userId != Settings.getAccount()) {
+        // key is built from the signed-in sub: the token of an account signed
+        // out offline may still be registered to it.
+        if (Settings.accountKeyOf(updated.userId) != Settings.getAccount()) {
           _logger.d('Dropped a message for another account');
           break;
         }

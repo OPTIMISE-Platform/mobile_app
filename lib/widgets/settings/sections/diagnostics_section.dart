@@ -43,6 +43,7 @@ SettingsSection diagnosticsSection(BuildContext context, AppState state) {
               "Username: ${Auth().getUsername()}\n"
               "FCM Token (SHA1): ${sha1.convert(utf8.encode(state.fcmToken ?? ""))}\n"
               "Local Mode:  ${settings_service.Settings.getLocalMode()}\n\n"
+              "Platform: ${settings_service.Settings.getPlatform()?.id}\n"
               "Keycloak Url: ${settings_service.Settings.getKeycloakUrl()}\n"
               "Keycloak Redirect: ${settings_service.Settings.getKeycloakRedirect()}\n"
               "Api Url: ${settings_service.Settings.getApiUrl()}\n";
@@ -86,11 +87,13 @@ SettingsSection diagnosticsSection(BuildContext context, AppState state) {
                 TextButton(
                     child: const Text("Clear Log"),
                     onPressed: () async {
-                      if (isar != null) {
-                        await isar!.writeTxn(() async => await isar!
-                            .exceptionLogElements
-                            .where()
-                            .deleteAll());
+                      final db = isar;
+                      if (db != null) {
+                        await AccountDb.writeTo(
+                            db,
+                            () => db.exceptionLogElements
+                                .where()
+                                .deleteAll());
                       }
                       if (!context.mounted) return;
                       Navigator.pop(context);

@@ -19,7 +19,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:logger/logger.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/services/cache_helper.dart';
+import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/services/favorites_migration.dart';
 import 'package:mobile_app/theme.dart';
@@ -30,6 +32,7 @@ import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/exceptions/account_changed_exception.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/widgets/shared/app_bar.dart';
@@ -37,6 +40,20 @@ import 'package:mobile_app/shared/error_reporter.dart';
 
 class Home extends StatefulWidget {
   const Home({super.key});
+
+  static final _logger = Logger();
+
+  /// The end of the background cache refresh after a login that failed.
+  /// Silent for a request a switch cancelled or whose token may not go to
+  /// its host.
+  @visibleForTesting
+  static void cacheRefreshFailed(Object e) {
+    if (AccountChangedException.isIn(e)) {
+      _logger.d("Cache not refreshed: $e");
+      return;
+    }
+    Toast.showToastNoContext("Could not refresh cache");
+  }
 
   @override
   State<StatefulWidget> createState() => _HomeState();
@@ -53,6 +70,9 @@ class _HomeState extends State<Home> {
   String _pw = "";
   bool _pwHidden = true;
   bool _imagePrecached = false;
+
+  /// Whether the platform choice shows although a platform is chosen.
+  bool _choosingPlatform = false;
 
   /// Whether the sign-in with a code shows instead of the password form.
   bool _withCode = false;
@@ -100,9 +120,7 @@ class _HomeState extends State<Home> {
     unawaited(
       CacheHelper.refreshCache()
           .then((_) => AppState().pushRefresh())
-          .catchError(
-            (_) => Toast.showToastNoContext("Could not refresh cache"),
-          ),
+          .catchError(Home.cacheRefreshFailed),
     );
   }
 
@@ -129,6 +147,50 @@ class _HomeState extends State<Home> {
       ErrorReporter.log("Code login failed", e, s);
       if (current()) setState(() => _codeError = "Sign-in failed");
     }
+  }
+
+  /// The settings hold the choice once the call returns; the write itself is
+  /// not awaited before the form shows.
+  void _choosePlatform(PlatformConfig platform) {
+    final stored = context.read<Auth>().selectPlatform(platform);
+    setState(() => _choosingPlatform = false);
+    unawaited(stored.catchError((Object e, StackTrace s) =>
+        ErrorReporter.log("Could not store the platform", e, s)));
+  }
+
+  List<Widget> _platformChoice(BuildContext context) {
+    return [
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: Spacing.lg),
+        child: Text(
+          "Choose your platform",
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+      ),
+      for (final platform in PlatformConfig.all)
+        Padding(
+          padding: const EdgeInsets.only(bottom: Spacing.sm),
+          child: ElevatedButton(
+            key: ValueKey("platform-${platform.id}"),
+            onPressed: () => _choosePlatform(platform),
+            child: Text(platform.name),
+          ),
+        ),
+    ];
+  }
+
+  Widget _platformRow(PlatformConfig platform) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Text("Platform: ${platform.name}"),
+        TextButton(
+          onPressed: () => setState(() => _choosingPlatform = true),
+          child: const Text("Change"),
+        ),
+      ],
+    );
   }
 
   void _cancelCodeLogin() {
@@ -299,6 +361,7 @@ class _HomeState extends State<Home> {
             body: const Center(child: DelayedCircularProgressIndicator()),
           );
         }
+        final platform = Settings.getLoginPlatform();
         // Back leaves the sign-in with a code, not the app.
         return PopScope(
           canPop: !_withCode,
@@ -318,7 +381,10 @@ class _HomeState extends State<Home> {
                     ),
                     if (_withCode)
                       ..._codeView(context)
+                    else if (platform == null || _choosingPlatform)
+                      ..._platformChoice(context)
                     else ...[
+                      _platformRow(platform),
                       TextFormField(
                         decoration: const InputDecoration(hintText: "Username"),
                         keyboardType: TextInputType.text,

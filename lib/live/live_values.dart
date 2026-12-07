@@ -20,7 +20,6 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:logger/logger.dart';
 import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/live/client_certificate.dart';
@@ -120,9 +119,18 @@ class LiveValues with WidgetsBindingObserver {
         _contextOf = contextOf ?? _realContext,
         _gatewayLogin = gatewayLogin ?? loadMgwBrokerCredentials,
         _clientId = clientId ?? liveClientId,
-        _cloudEndpoint = cloudEndpoint ?? (() => parseLiveMqttUrl(dotenv.maybeGet('LIVE_MQTT_URL'))),
+        _cloudEndpoint = cloudEndpoint ?? (() => parseLiveMqttUrl(cloudBrokerUrl())),
         _protocol = protocol ?? ProtocolsService.getProtocol,
         _deviceById = deviceById ?? _loadDevice;
+
+  /// The live broker of the selected platform. Read on every route decision,
+  /// so a platform chosen later applies.
+  static String? platformBrokerUrl() =>
+      Settings.isInitialized ? Settings.getPlatform()?.liveMqttUrl : null;
+
+  /// Where an instance made without `cloudEndpoint` finds the cloud broker.
+  @visibleForTesting
+  static String? Function() cloudBrokerUrl = platformBrokerUrl;
 
   /// From the loaded devices, else fetched once by id.
   static Future<DeviceInstance?> _loadDevice(String id) async {
@@ -180,8 +188,8 @@ class LiveValues with WidgetsBindingObserver {
   static String gatewayRoute(String pairingId) => 'gateway:$pairingId';
 
   /// Counts one more view of [device]; the first one subscribes, as soon as
-  /// the device can be reached (a paired gateway, or the cloud with
-  /// `LIVE_MQTT_URL`).
+  /// the device can be reached (a paired gateway, or the cloud of a platform
+  /// with a live broker).
   LiveHandle watch(DeviceInstance device) {
     _checkAccount();
     final watch = _acquire(device);

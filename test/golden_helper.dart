@@ -25,6 +25,7 @@ import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/mgw/storage.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/shared/display_time.dart';
 import 'package:mobile_app/live/live_values.dart';
@@ -76,8 +77,12 @@ Future<void> setUpGoldenEnvironment() async {
   LiveConnection.factory = OfflineLiveConnection.new;
   // A released connection would otherwise linger past the end of the test.
   LiveValues.instance.lingerForTest = Duration.zero;
+  // No cloud broker, so a watched device opens no cloud connection unless a
+  // test asks for the platform's.
+  LiveValues.cloudBrokerUrl = () => null;
   // The sensor tabs, dashboards and favorites are stored per account.
   if (Settings.getAccount() == null) await Settings.setAccount("test-account");
+  await pinTestServers();
   FlutterSecureStorage.setMockInitialValues({});
   ErrorReporter.present = (_) {};
   await _loadTestFonts();
@@ -87,6 +92,16 @@ Future<void> setUpGoldenEnvironment() async {
   // NotificationList, fed straight from AppState) still calls toDisplayTime,
   // and left on .toLocal() its goldens depend on the machine's time zone.
   useUtcForDisplayTime = true;
+}
+
+/// Points the API and auth server of every platform at `https://localhost`,
+/// which the tests treat as the platform, instead of the real hosts. Through
+/// the overrides, so a test that clears the settings calls this again.
+Future<void> pinTestServers() async {
+  for (final platform in PlatformConfig.all) {
+    await Settings.setApiUrl("https://localhost", platform);
+    await Settings.setKeycloakUrl("https://localhost", platform);
+  }
 }
 
 /// Several widgets call `Toast.showToastNoContext` directly, which reaches the

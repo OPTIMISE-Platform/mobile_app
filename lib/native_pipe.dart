@@ -22,10 +22,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:isar_community/isar.dart';
+import 'package:mutex/mutex.dart';
 import 'package:mobile_app/config/functions/function_config.dart';
 import 'package:mobile_app/models/device_command.dart';
 import 'package:mobile_app/models/device_group.dart';
 import 'package:mobile_app/models/device_instance.dart';
+import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/device_commands.dart';
 import 'package:mobile_app/shared/device_controls.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
@@ -91,6 +93,7 @@ class NativePipe {
     if (prepare != null) _prepare = prepare;
     controlMethodChannel.setMethodCallHandler((call) async {
       await _awaitReady();
+      await _followAccount();
       switch (call.method) {
         case "getToggleStateless":
           return json.encode(await _listControls());
@@ -122,6 +125,27 @@ class NativePipe {
       // an engine the system keeps.
       _ready = null;
       Error.throwWithStackTrace(e, s);
+    });
+  }
+
+  static final _following = Mutex();
+
+  /// In the engine without the app: the app may have switched the account
+  /// since the last call. Then that account's database and credentials are
+  /// used, and what was loaded from the previous one is dropped and loaded
+  /// again. Throws while the app signals that no account is in use.
+  static Future<void> _followAccount() async {
+    if (_prepare == null) return;
+    await _following.protect(() async {
+      final before = AccountDb.activeSlot;
+      await AccountDb.followSignal();
+      await Auth().follow(AccountDb.followed!);
+      if (AccountDb.activeSlot == before) return;
+      final state = AppState();
+      state.clearDeviceData();
+      state.clearNetworkData();
+      state.clearData();
+      await loadForControls();
     });
   }
 

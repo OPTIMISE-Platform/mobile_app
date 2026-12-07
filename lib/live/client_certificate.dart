@@ -80,8 +80,13 @@ class ClientCertificates {
   @visibleForTesting
   static final replacedForHostname = <String>{};
 
-  /// Deletes the stored key and certificate of [account]; no revoke.
-  static Future<void> forget(String account) => _mutex.protect(() => _forget(account));
+  /// Deletes the stored key and certificate of [account]; no revoke. Not
+  /// when [unless], asked under the lock, is true.
+  static Future<void> forget(String account, {bool Function()? unless}) =>
+      _mutex.protect(() async {
+        if (unless != null && unless()) return;
+        await _forget(account);
+      });
 
   static Future<void> _forget(String account) async {
     // Each on its own: a failing first deletion must not keep the second.
@@ -96,13 +101,14 @@ class ClientCertificates {
     if (failure != null) throw failure;
   }
 
-  /// Deletes the key and certificate of every account but [keep]. What an
-  /// account switch wipes: the previous account is not known to the wipe, so
-  /// it is everything that is not the current one. Does nothing without
-  /// [keep]. Also nothing while the secure storage cannot be trusted, so that
-  /// a pending wipe ends: the certificates go with the check's reset of the
-  /// file, or with the next account switch.
-  static Future<void> forgetAllBut(String? keep) async {
+  /// Deletes the key and certificate of every account but [keep] and
+  /// [alsoKeep]. What an account switch wipes: the previous account is not
+  /// known to the wipe, so it is everything that is not a known one. Does
+  /// nothing without [keep]. Also nothing while the secure storage cannot be
+  /// trusted, so that a pending wipe ends: the certificates go with the
+  /// check's reset of the file, or with the next account switch.
+  static Future<void> forgetAllBut(String? keep,
+      {Iterable<String> alsoKeep = const []}) async {
     if (keep == null || keep.isEmpty) return;
     await SecureStorageHealth.checked;
     if (!SecureStorageHealth.trusted) return;
@@ -115,7 +121,9 @@ class ClientCertificates {
             : key.startsWith(_certPrefix)
                 ? key.substring(_certPrefix.length)
                 : null;
-        if (account == null || account == keep) continue;
+        if (account == null || account == keep || alsoKeep.contains(account)) {
+          continue;
+        }
         try {
           await _secure.delete(key: key);
         } catch (e) {

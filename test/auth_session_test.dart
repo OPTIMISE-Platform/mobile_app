@@ -21,12 +21,14 @@ import 'package:dio/dio.dart';
 import 'package:dio_cache_interceptor/dio_cache_interceptor.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:hive/hive.dart';
 import 'package:http_cache_hive_store/http_cache_hive_store.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
 import 'package:mobile_app/live/client_certificate.dart';
+import 'package:mobile_app/services/account_registry.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/cache_helper.dart';
@@ -146,7 +148,9 @@ void main() {
     Auth.clientSetupTimeout = _bound;
     Auth.tokenRefreshTimeout = _bound;
     ApiAvailableService.probeOverride = () async => true;
-    await Settings.setAccount("test-account");
+    // On the slot whose credentials the store's helpers read, also after a
+    // test that gave it to another account.
+    await Settings.setAccount("test-account", slot: AccountSlots.legacy);
     // Set by the sessions and logouts of earlier tests.
     await Settings.setCredentialsStored(false);
     await Settings.setSignedOut(false);
@@ -178,7 +182,7 @@ void main() {
         "grant_type": "password",
         "username": "user",
         "password": "pw",
-        "client_id": dotenv.env["KEYCLOAK_CLIENTID"],
+        "client_id": PlatformConfig.optimise.clientId,
         "scope": "offline_access openid profile email",
       });
       expect(Auth().loggedIn, isTrue);
@@ -216,7 +220,7 @@ void main() {
       expect(request.bodyFields, {
         "grant_type": "refresh_token",
         "refresh_token": "refresh-expired",
-        "client_id": dotenv.env["KEYCLOAK_CLIENTID"],
+        "client_id": PlatformConfig.optimise.clientId,
         "scope": "offline_access openid profile email",
       });
     });
@@ -299,6 +303,38 @@ void main() {
       expect(Auth().loggedIn, isTrue);
       expect(headers["authorization"], "Bearer stored");
       expect(server.requests, isEmpty);
+    });
+
+    test("of another account than the one recorded, as a kill between their "
+        "write and the record left them, take over its slot after its data "
+        "is wiped", () async {
+      var wipes = 0;
+      CacheHelper.beforeAccountWipeForTest = () => wipes++;
+      addTearDown(() async {
+        CacheHelper.beforeAccountWipeForTest = null;
+        await Hive.box<String>("settings.box").delete("login_platform");
+        await Settings.setAccountWipePending(false);
+        await Settings.setFcmTokenDeletionPending(false);
+      });
+      // Credentials on a slot are those of its entry's platform, whatever
+      // the login screen shows now: only versions from before slots, which
+      // knew one platform, could leave them.
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      store.put(credentials("stored", sub: "account-b"));
+
+      await _within(Auth().init());
+      await _until(() => !Settings.getAccountWipePending());
+
+      expect(Auth().loggedIn, isTrue);
+      expect(wipes, 1);
+      expect(Settings.getAccount(), "account-b");
+      expect(AccountRegistry.entries, {
+        "account-b": isA<AccountEntry>()
+            .having((e) => e.slot, "slot", AccountSlots.legacy)
+            .having((e) => e.platformId, "platform", "optimise")
+            .having((e) => e.username, "username", "user-account-b"),
+      });
+      expect(Settings.getPlatform(), same(PlatformConfig.optimise));
     });
 
     test("that cannot be read are not deleted, and the next call reads again",
@@ -396,6 +432,8 @@ void main() {
       final epoch = AccountEpoch.current;
 
       await _within(Auth().logout(_GoneContext()));
+      // The data of the account goes after the login screen shows.
+      await _within(Auth().deletionsForTest);
 
       expect(Auth().loggedIn, isFalse);
       expect(storedToken(), isNull);
@@ -436,8 +474,10 @@ void main() {
         final epoch = AccountEpoch.current;
 
         await _within(Auth().logout(_GoneContext()));
-
         expect(Auth().loggedIn, isFalse);
+        // The data of the account goes after the login screen shows.
+        await _within(Auth().deletionsForTest);
+
         expect(store.data.keys, isNot(contains(credentialsKey)));
         for (final key in certificate) {
           expect(store.data.keys, isNot(contains(key)),

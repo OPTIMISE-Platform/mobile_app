@@ -25,7 +25,7 @@ import 'package:mobile_app/shared/dio_factory.dart';
 import 'package:mobile_app/services/auth.dart';
 
 class AspectsService {
-  static String uri =
+  static String get uri =>
       '${Settings.getApiUrl() ?? 'localhost'}/device-repository/aspects';
 
   static Future<List<Aspect>> getAspects(

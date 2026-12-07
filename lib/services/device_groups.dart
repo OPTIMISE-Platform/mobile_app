@@ -119,10 +119,10 @@ class DeviceGroupsService {
       })));
     }
     await Future.wait(futures);
-    if (isar != null && collection != null) {
-      await AccountEpoch.writeIfCurrent(isar!, epoch, () async {
-        await applyFavoriteMirror(groupsRepo);
-        await collection.putAll(groupsRepo);
+    if (isar != null) {
+      await AccountDb.writeIfCurrent(epoch, (db) async {
+        await applyFavoriteMirror(groupsRepo, db: db);
+        await db.deviceGroups.putAll(groupsRepo);
       });
     } else {
       await applyFavoriteMirror(groupsRepo);
@@ -135,12 +135,15 @@ class DeviceGroupsService {
   /// what a favorite is; the flag on the cached row only serves the Isar
   /// favorites query. Called inside the write that stores the rows, so a
   /// favorite tapped while the groups were loading is not overwritten. A row
-  /// still counts until FavoritesMigration has moved what is on it.
-  static Future<void> applyFavoriteMirror(List<DeviceGroup> groups) async {
+  /// of [db], by default the database in use, still counts until
+  /// FavoritesMigration has moved what is on it.
+  static Future<void> applyFavoriteMirror(List<DeviceGroup> groups,
+      {Isar? db}) async {
+    final source = db ?? isar;
     final favoriteIds = Settings.getFavoriteGroupIds();
     final Set<String> notYetMoved =
-        isar != null && !Settings.getFavoritesMoved()
-            ? (await isar!.deviceGroups
+        source != null && !Settings.getFavoritesMoved()
+            ? (await source.deviceGroups
                     .where()
                     .favoriteEqualTo(true)
                     .idProperty()
@@ -189,8 +192,8 @@ class DeviceGroupsService {
     savedGroup.favorite = Settings.getFavoriteGroupIds().contains(savedGroup.id);
 
     if (isar != null) {
-      await AccountEpoch.writeIfCurrent(
-          isar!, epoch, () => isar!.deviceGroups.put(savedGroup));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.deviceGroups.put(savedGroup));
     }
 
     return savedGroup;
@@ -232,14 +235,15 @@ class DeviceGroupsService {
     }
     final savedGroup = DeviceGroup.fromJson(resp.data);
     if (isar != null) {
-      await AccountEpoch.writeIfCurrent(
-          isar!, epoch, () => isar!.deviceGroups.put(savedGroup));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.deviceGroups.put(savedGroup));
     }
 
     return savedGroup.initImage();
   }
 
   static Future<void> deleteDeviceGroup(String id) async {
+    final epoch = AccountEpoch.current;
     String uri =
         '${Settings.getApiUrl() ?? 'localhost'}/device-manager/device-groups/$id';
 
@@ -253,9 +257,8 @@ class DeviceGroupsService {
     }
 
     if (isar != null) {
-      await isar!.writeTxn(() async {
-        await isar!.deviceGroups.delete(fastHash(id));
-      });
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.deviceGroups.delete(fastHash(id)));
     }
 
     return;

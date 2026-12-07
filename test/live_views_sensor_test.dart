@@ -15,9 +15,10 @@
  */
 
 import 'package:flutter/material.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/config/platforms.dart';
+import 'package:mobile_app/live/live_values.dart';
 import 'package:mobile_app/models/device_group.dart';
 import 'package:mobile_app/models/device_type.dart';
 import 'package:mobile_app/models/sensor_pin.dart';
@@ -38,16 +39,18 @@ void main() {
   final made = <RecordingConnection>[];
   final loadPinnedOriginal = loadPinnedDevices;
 
-  setUp(() {
+  setUp(() async {
     made.clear();
     recordConnectionsInto(made);
     // Devices are watched through the cloud: the page's own network load
-    // replaces the test's networks with the backend's, which lists none.
-    dotenv.env['LIVE_MQTT_URL'] = 'ssl://mqtt.test:28888';
+    // replaces the test's networks with the backend's, which lists none. The
+    // test account is on optimise, which has a live broker.
+    expect(Settings.getPlatform(), same(PlatformConfig.optimise));
+    LiveValues.cloudBrokerUrl = LiveValues.platformBrokerUrl;
   });
 
   tearDown(() {
-    dotenv.env.remove('LIVE_MQTT_URL');
+    LiveValues.cloudBrokerUrl = () => null;
     loadPinnedDevices = loadPinnedOriginal;
     restoreConnections();
     resetAppStateForGolden();

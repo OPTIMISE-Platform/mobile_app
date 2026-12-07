@@ -187,7 +187,8 @@ class ApiAvailableService {
       final dio = await DioFactory.create(DioConfig.standard);
       final options =
           Options(extra: {probeExtra: true}, validateStatus: (_) => true);
-      final api = Settings.getApiUrl();
+      // The platform of the session in use, or of the login while none is.
+      final api = Settings.getApiUrl(Auth.sessionPlatform);
       final answers = await Future.wait([
         dio
             .get(Auth().discoveryUrl, options: options)
@@ -208,7 +209,9 @@ class ApiAvailableService {
     if (!Settings.isInitialized) return false;
     final host = uri.host.toLowerCase();
     if (host.isEmpty) return false;
-    return [Settings.getApiUrl(), Settings.getKeycloakUrl()].any((url) =>
+    final platform = Auth.sessionPlatform;
+    return [Settings.getApiUrl(platform), Settings.getKeycloakUrl(platform)]
+        .any((url) =>
         url != null && Uri.tryParse(url)?.host.toLowerCase() == host);
   }
 
