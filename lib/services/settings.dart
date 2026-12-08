@@ -518,10 +518,6 @@ class Settings {
     await _box!.flush();
   }
 
-  /// The value [getAccount] holds for the user [sub] of the login platform.
-  static String accountKeyOf(String sub) =>
-      (getLoginPlatform() ?? PlatformConfig.optimise).accountKey(sub);
-
   /// The platform the server settings address when the caller names none.
   static PlatformConfig? _addressedPlatform() =>
       getPlatform() ?? getLoginPlatform();
@@ -619,7 +615,8 @@ class Settings {
     return _box!.put(_preReleaseModeKey, value.toString());
   }
 
-  /// The key of the account currently signed in ([accountKeyOf] its `sub`),
+  /// The key of the account currently signed in (its `sub` as
+  /// [PlatformConfig.accountKey] of its platform makes it),
   /// remembered by [Auth] so it is available synchronously and without a
   /// client (offline start). Never cleared on logout: the favorites below are
   /// keyed by it and must survive until the same account returns.

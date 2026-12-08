@@ -24,9 +24,11 @@ import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/models/device_search_filter.dart';
 import 'package:mobile_app/models/device_state.dart';
 import 'package:mobile_app/models/sensor_pin.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/shared/device_controls.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
+import 'package:mobile_app/shared/unavailability.dart';
 import 'package:mobile_app/theme.dart';
 import 'package:mobile_app/widgets/shared/delay_circular_progress_indicator.dart';
 import 'package:mobile_app/widgets/shared/grouped_list_tile.dart';
@@ -445,6 +447,9 @@ abstract class _PickTarget {
 
   /// Only a device can disambiguate a value by service group.
   DeviceInstance? get device;
+
+  /// Whether the account may send commands to it; else no control is offered.
+  bool get mayControl;
 }
 
 class _DeviceTarget implements _PickTarget {
@@ -467,6 +472,9 @@ class _DeviceTarget implements _PickTarget {
 
   @override
   List<DeviceState> shownStates(List<DeviceState> prepared) => prepared;
+
+  @override
+  bool get mayControl => mayControlDevice(_device);
 }
 
 class _GroupTarget implements _PickTarget {
@@ -488,6 +496,9 @@ class _GroupTarget implements _PickTarget {
 
   @override
   List<DeviceState> shownStates(List<DeviceState> prepared) => _group.shownStates;
+
+  @override
+  bool get mayControl => mayControlGroup(_group);
 }
 
 /// Lists the values of one device or group, each one checkable.
@@ -524,14 +535,16 @@ class _ValuePickerState extends State<_ValuePicker> {
 
   /// Readable measurements first, then controls (switches and other inputs),
   /// then the inputs that feed a measured value to the device.
-  late final List<DeviceState> _selectable = _shown
-      .where((s) => !_setOnCard.contains(s))
-      .toList()
+  late final List<DeviceState> _sorted = _shown.where((s) => !_setOnCard.contains(s)).toList()
     ..sort((a, b) {
       final byKind = _rank(a).compareTo(_rank(b));
       if (byKind != 0) return byKind;
       return _label(a).title.compareTo(_label(b).title);
     });
+
+  /// [_sorted] without the controls while the account may not send them, set
+  /// at each build: the permission may be answered after the picker opened.
+  List<DeviceState> _selectable = const [];
 
   static int _rank(DeviceState state) => !state.isControlling
       ? 0
@@ -570,7 +583,12 @@ class _ValuePickerState extends State<_ValuePicker> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      ListenableBuilder(listenable: AccountPermissions.instance, builder: (context, _) => _buildPage(context));
+
+  Widget _buildPage(BuildContext context) {
+    final selectable = _selectable =
+        widget.target.mayControl ? _sorted : _sorted.where((s) => !s.isControlling).toList(growable: false);
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.target.title),
@@ -582,14 +600,14 @@ class _ValuePickerState extends State<_ValuePicker> {
           ),
         ],
       ),
-      body: _selectable.isEmpty
+      body: selectable.isEmpty
           ? const Center(child: Text('No values available'))
           : Scrollbar(
               child: SectionedListView(
                 sections: [
                   ListSection<DeviceState>(
                     id: "values",
-                    items: _selectable,
+                    items: selectable,
                     keyOf: _valueKey,
                     itemBuilder: (_, state, position) => GroupedListTile(
                       position: position,

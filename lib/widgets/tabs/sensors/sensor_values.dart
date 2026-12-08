@@ -29,12 +29,14 @@ import 'package:mobile_app/models/device_search_filter.dart';
 import 'package:mobile_app/models/device_state.dart';
 import 'package:mobile_app/models/sensor_pin.dart';
 import 'package:mobile_app/models/sensor_tab.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/services/device_connection_states.dart';
 import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/services/haptic_feedback_proxy.dart';
 import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/theme.dart';
 import 'package:mobile_app/widgets/shared/delay_circular_progress_indicator.dart';
+import 'package:mobile_app/widgets/shared/no_permission.dart';
 import 'package:mobile_app/widgets/tabs/device_tabs.dart';
 import 'package:mobile_app/widgets/tabs/sensors/name_icon_dialog.dart';
 import 'package:mobile_app/widgets/tabs/sensors/reorder_page.dart';
@@ -1003,13 +1005,15 @@ class _SensorValuesState extends State<SensorValues>
     // Rebuild just this card when its device's or group's values change, so
     // values that arrive progressively show up without rebuilding the grid.
     return ListenableBuilder(
-      listenable: _notifierFor(pin),
+      listenable: Listenable.merge([_notifierFor(pin), AccountPermissions.instance]),
       builder: (context, _) {
         final title = _titleOf(pin, state);
         final icon = sensorIcon(pin.iconName);
         final states = device?.states ?? group?.states;
-        // Without a state yet the pin's function is all there is to go by.
+        // Without a state yet the pin's function is all there is to go by. An
+        // account that may not switch it gets the plain reading card.
         final switchTile = !pin.isControlling &&
+            _mayControl(device, group) &&
             isOnOffReading(pin.functionId) &&
             (state == null ||
                 states == null ||
@@ -1135,6 +1139,7 @@ class _SensorValuesState extends State<SensorValues>
                               child: switchTile
                                   ? SwitchTileFooter(
                                       reading: reading,
+                                      refused: state?.readRefused ?? false,
                                       unavailable: unavailability,
                                       busy: state != null &&
                                           (state.transitioning ||
@@ -1251,6 +1256,13 @@ class _SensorValuesState extends State<SensorValues>
   /// device list distinguishes.
   bool _isUnavailable(DeviceInstance device) => deviceUnavailability(device) != null;
 
+  /// Whether the account may send commands to the card's device or group.
+  bool _mayControl(DeviceInstance? device, DeviceGroup? group) => device != null
+      ? mayControlDevice(device)
+      : group != null
+          ? mayControlGroup(group)
+          : true;
+
   /// What toggling an on/off tile does, or null when the tile is passive.
   ///
   /// An unknown state never switches: its controlling function would be
@@ -1263,7 +1275,8 @@ class _SensorValuesState extends State<SensorValues>
   ) {
     if (state == null ||
         state.transitioning ||
-        SwitchCommands.isRunning(state)) {
+        SwitchCommands.isRunning(state) ||
+        !_mayControl(device, group)) {
       return null;
     }
     final target = onOffTargetFunction(onOffReadingOf(state.value));
@@ -1307,7 +1320,7 @@ class _SensorValuesState extends State<SensorValues>
   ) {
     if (state == null || state.transitioning) return null;
     final states = device?.states ?? group?.states;
-    if (states == null) return null;
+    if (states == null || !_mayControl(device, group)) return null;
     if (device != null && _isUnavailable(device)) return null;
 
     // Act on the control itself. A device's measurement is handed over as it is,
@@ -1352,6 +1365,7 @@ class _SensorValuesState extends State<SensorValues>
   ) {
     final states = device?.states ?? group?.states;
     if (state == null || states == null || state.isControlling) return null;
+    if (!_mayControl(device, group)) return null;
     if (device != null && _isUnavailable(device)) return null;
     if (group != null && groupUnavailability(group) != null) return null;
     final own = hasTargetRole(state);
@@ -1417,6 +1431,7 @@ class _SensorValuesState extends State<SensorValues>
     DeviceGroup? group,
   ) {
     if (state.transitioning) return const DelayedCircularProgressIndicator();
+    if (state.readRefused) return const NoPermissionValue();
 
     // A group has no connection state of its own, so it never shows the
     // unavailability icons — its members' reachability isn't known here.

@@ -68,8 +68,8 @@ void main() {
               "device-1", "Basement dehumidifier north-west storage room unit two",
               deviceTypeId: "device-type-1")
         ]);
-    backend.serveJson("POST", "/device-command/commands/batch", 200, [
-      {"status_code": 200, "message": 22.5}
+    backend.serveJson("POST", "/db/v3/last-values", 200, [
+      {"value": 22.5, "time": null}
     ]);
     // No history - the sparkline is not what this test is about.
     backend.serveJson("POST", "/db/v3/queries", 200, [[]]);

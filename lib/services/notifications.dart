@@ -28,6 +28,8 @@ import 'package:mobile_app/exceptions/unexpected_status_code_exception.dart';
 import 'package:mobile_app/shared/dio_factory.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
+import 'package:mobile_app/exceptions/account_changed_exception.dart';
+import 'package:mobile_app/shared/account_epoch.dart';
 
 class NotificationsService {
   static final _logger = Logger(
@@ -88,14 +90,21 @@ class NotificationsService {
     }
   }
 
-  static Future deleteNotifications(List<String> ids) async {
+  /// Deletes [ids] on the backend. With [epoch], throws an
+  /// [AccountChangedException] instead of sending once the account changed
+  /// since: the headers would be the next account's.
+  static Future deleteNotifications(List<String> ids, {int? epoch}) async {
+    final url = baseUrl;
     final headers = await Auth().getHeaders();
     final dio = await DioFactory.create(DioConfig.standard);
-    final resp = await dio.delete(baseUrl,
+    if (epoch != null && epoch != AccountEpoch.current) {
+      throw const AccountChangedException();
+    }
+    final resp = await dio.delete(url,
         options: Options(headers: headers), data: json.encode(ids));
 
     if (resp.statusCode == null || resp.statusCode! > 204) {
-      throw UnexpectedStatusCodeException(resp.statusCode, baseUrl);
+      throw UnexpectedStatusCodeException(resp.statusCode, url);
     }
   }
 

@@ -137,6 +137,19 @@ void main() {
           reason: "still due, so the next resume retries");
     });
 
+    test("nothing is refreshed while another account takes over", () async {
+      await _store([]);
+      await _devicesOverdue();
+      backend.serveDevicesPaged(_devices(10));
+      Auth().fallingBackForTest = true;
+      addTearDown(() => Auth().fallingBackForTest = false);
+
+      await CacheHelper.scheduleCacheUpdates();
+
+      expect(await isar!.deviceInstances.count(), 0);
+      expect(Settings.getCacheUpdated("devices"), isNull);
+    });
+
     test("a refresh running across a retried account wipe stays due",
         () async {
       await _store([]);

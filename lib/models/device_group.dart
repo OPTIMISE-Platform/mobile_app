@@ -175,7 +175,7 @@ class DeviceGroup {
           states[i].value = value;
         }
         states[i].transitioning = false;
-      }));
+      }, state: states[i]));
     }
     return result;
   }

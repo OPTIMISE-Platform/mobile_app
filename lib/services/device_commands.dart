@@ -33,6 +33,8 @@ import 'package:mobile_app/shared/dio_factory.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
+import 'package:mobile_app/services/account_permissions.dart';
+import 'package:mobile_app/shared/account_epoch.dart';
 
 
 /// How long device-command waits for the devices of a batch. Both clients
@@ -46,6 +48,9 @@ const LOG_PREFIX = "DEVICE-COMMAND";
 
 /// device-command's status for a command the gateway leaves to the platform.
 const leftToPlatformStatus = 513;
+
+/// The message of a command the platform refused (403), which the widgets toast.
+const notPermittedMessage = "not permitted for this account";
 
 class DeviceCommandPath {
   late MgwCoreService mgwCoreService;
@@ -246,13 +251,24 @@ class DeviceCommandsService {
 
   /// Sends [commands] to the platform in one batch. A failed request answers
   /// 502 for each command rather than being repeated: a command is not
-  /// idempotent.
+  /// idempotent. A batch the platform refuses (403) answers 403 for each.
+  /// Only a batch with a control tells [AccountPermissions] what the account
+  /// may do: a read may be refused for a reason of its own.
   static Future<List<DeviceCommandResponse>> _runOnPlatform(
       List<DeviceCommand> commands, bool preferEventValue) async {
+    final epoch = AccountEpoch.current;
+    final controls = commands.any((c) => c.function_id.startsWith(controllingFunctionPrefix));
     try {
-      return await DeviceCommandCloud().runCommands(commands, preferEventValue);
+      final answers = await DeviceCommandCloud().runCommands(commands, preferEventValue);
+      if (controls) AccountPermissions.instance.noteAllowed(GatedAction.deviceCommand, epoch);
+      return answers;
     } on DioException catch (e) {
       _logger.e("Cant run cloud commands :${e.message}");
+      if (e.response?.statusCode == 403) {
+        if (controls) AccountPermissions.instance.noteRefused(GatedAction.deviceCommand, epoch);
+        return List<DeviceCommandResponse>.generate(
+            commands.length, (index) => DeviceCommandResponse(403, notPermittedMessage));
+      }
       final message = _platformFailureMessage(e);
       return List<DeviceCommandResponse>.generate(
           commands.length, (index) => DeviceCommandResponse(502, message));

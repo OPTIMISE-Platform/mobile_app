@@ -24,18 +24,25 @@ import 'package:hive/hive.dart';
 import 'package:http/http.dart' as http;
 import 'package:mobile_app/app_initializer.dart';
 import 'package:dio/dio.dart';
+import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/exceptions/account_changed_exception.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
+import 'package:mobile_app/live/client_certificate.dart';
+import 'package:mobile_app/live/live_values.dart';
+import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/services/account_registry.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/settings.dart';
+import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/shared/isar.dart';
+import 'package:mobile_app/shared/http_client_adapter.dart';
 import 'package:mobile_app/shared/secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'fake_auth_server.dart';
+import 'fake_backend.dart';
 import 'golden_helper.dart';
 
 Future<void> _until(bool Function() condition) async {
@@ -56,6 +63,29 @@ http.Response _expiredTokens(String accessToken, String sub) {
 
 /// The sub that [token] was issued to, as `tok-<sub>` or `refreshed-<sub>`.
 String _subOf(String token) => token.split("-").last;
+
+final _cancelled = isA<DioException>()
+    .having((e) => e.type, "type", DioExceptionType.cancel)
+    .having((e) => e.error, "error", isA<AccountChangedException>());
+
+/// Records each request whose cancellation reached the adapter.
+class _CancelRecorder implements HttpClientAdapter {
+  _CancelRecorder(this.inner);
+
+  final HttpClientAdapter inner;
+  final cancelled = <String>[];
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) {
+    cancelFuture?.then(
+        (_) => cancelled.add("${options.method} ${options.uri.path}"));
+    return inner.fetch(options, requestStream, cancelFuture);
+  }
+
+  @override
+  void close({bool force = false}) => inner.close(force: force);
+}
 
 /// Fails the read of the check entry as an undecryptable Android store does,
 /// which resets the storage at once.
@@ -137,6 +167,8 @@ void main() {
     FakeAuthServer.uninstall();
     LegacyIdentityStore.uninstall();
     Auth.serverAvailableOverride = null;
+    Auth.loginTimeout = const Duration(seconds: 30);
+    Auth.tokenRefreshTimeout = const Duration(seconds: 5);
     await Auth().resetForTest();
     ApiAvailableService.resetForTest();
     SecureStorageHealth.resetForTest();
@@ -404,6 +436,616 @@ void main() {
     expect(tokenIn(slotX), isNull);
     expect(Settings.getSlotsToDelete(), isEmpty);
     expect(tokenIn(AccountSlots.legacy), "tok-a");
+  });
+
+  group("the FCM token registered for the account a switch leaves", () {
+    const fcmTokens = "/notifications-v2/fcm-tokens";
+    late FakeBackend backend;
+
+    List<RequestOptions> deregistrations() =>
+        backend.requests.where((r) => r.method == "DELETE").toList();
+
+    setUp(() async {
+      backend = FakeBackend()
+        ..serveJson("DELETE", "$fcmTokens/fcm-1", 200, null);
+      AppHttpClientAdapter.testOverride = backend;
+      // Apart from optimise's, so the request shows which platform it went to.
+      await Settings.setApiUrl(
+          "https://api.smartador.test", PlatformConfig.smartador);
+    });
+
+    tearDown(() async {
+      for (final hold in backend.holds.values) {
+        if (!hold.isCompleted) hold.complete();
+      }
+      await _within(Auth().fcmDeregistrationsForTest);
+      AppHttpClientAdapter.testOverride = null;
+      AppState().fcmToken = null;
+      Auth.logoutTimeout = const Duration(seconds: 5);
+    });
+
+    test("is deregistered at its platform with its access token, without a "
+        "request to the auth server", () async {
+      await login("a", PlatformConfig.optimise);
+      await login("b", PlatformConfig.smartador);
+      AppState().fcmToken = "fcm-1";
+      final authRequests = server.requests.length;
+
+      expect(await _within(Auth().switchTo("a")), AccountSwitch.switched);
+      await _within(Auth().fcmDeregistrationsForTest);
+
+      final sent = deregistrations().single;
+      expect(sent.uri.toString(), "https://api.smartador.test$fcmTokens/fcm-1");
+      expect(sent.headers["authorization"], "Bearer tok-b");
+      expect(server.requests, hasLength(authRequests));
+      expect(await header(), "Bearer tok-a");
+    });
+
+    test("is not deregistered with an expired token, which is not refreshed "
+        "for it", () async {
+      await login("a");
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b", PlatformConfig.smartador);
+      AppState().fcmToken = "fcm-1";
+      final tokenRequests = server.tokenRequests.length;
+
+      expect(await _within(Auth().switchTo("a")), AccountSwitch.switched);
+      await _within(Auth().fcmDeregistrationsForTest);
+
+      expect(deregistrations(), isEmpty);
+      expect(server.tokenRequests, hasLength(tokenRequests));
+    });
+
+    test("is deregistered once by a logout, not again by its fallback",
+        () async {
+      await login("a");
+      await login("b", PlatformConfig.smartador);
+      AppState().fcmToken = "fcm-1";
+
+      expect(await _within(Auth().logoutActive()), "a");
+      await _within(Auth().fcmDeregistrationsForTest);
+
+      expect(deregistrations().single.headers["authorization"], "Bearer tok-b");
+    });
+
+    test("is not waited for by the switch", () async {
+      Auth.logoutTimeout = const Duration(seconds: 30);
+      backend.holds["DELETE $fcmTokens/fcm-1"] = Completer<void>();
+      await login("a");
+      await login("b", PlatformConfig.smartador);
+      AppState().fcmToken = "fcm-1";
+
+      expect(
+          await Auth().switchTo("a").timeout(const Duration(seconds: 1)),
+          AccountSwitch.switched);
+      await _until(() => deregistrations().isNotEmpty);
+      expect(deregistrations(), hasLength(1), reason: "sent, not answered");
+      expect(await header(), "Bearer tok-a");
+    });
+
+    test("is aborted after the logout bound", () async {
+      Auth.logoutTimeout = const Duration(milliseconds: 100);
+      backend.holds["DELETE $fcmTokens/fcm-1"] = Completer<void>();
+      final recorder = _CancelRecorder(backend);
+      AppHttpClientAdapter.testOverride = recorder;
+      await login("a");
+      await login("b", PlatformConfig.smartador);
+      AppState().fcmToken = "fcm-1";
+
+      expect(await _within(Auth().switchTo("a")), AccountSwitch.switched);
+
+      await _within(Auth().fcmDeregistrationsForTest);
+      await _until(() => recorder.cancelled.isNotEmpty);
+      expect(recorder.cancelled, ["DELETE $fcmTokens/fcm-1"]);
+      expect(backend.holds.values.single.isCompleted, isFalse,
+          reason: "ended without an answer");
+    });
+
+    test("is deregistered when an added account takes over", () async {
+      await login("a", PlatformConfig.optimise);
+      AppState().fcmToken = "fcm-1";
+
+      await login("b", PlatformConfig.smartador);
+      await _within(Auth().fcmDeregistrationsForTest);
+
+      expect(Settings.getAccount(), "smartador:b");
+      final sent = deregistrations().single;
+      expect(sent.uri.toString(),
+          "${Settings.getApiUrl(PlatformConfig.optimise)}$fcmTokens/fcm-1");
+      expect(sent.headers["authorization"], "Bearer tok-a");
+    });
+  });
+
+  group("a refresh Keycloak refuses for the account in use", () {
+    test("falls back to the most recently used other account, and the "
+        "refused one stays known, signed out, with its slot", () async {
+      await login("a");
+      await login("b");
+      grants["c"] = () => _expiredTokens("tok-c", "c");
+      await login("c");
+      refreshes["c"] = () => oauthError("invalid_grant");
+      final slotC = slotOf("c");
+      final ended = Auth().sessionEnds.first;
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      final end = await _within(ended);
+
+      expect(end.ended.key, "c");
+      expect(end.ended.signedIn, isFalse);
+      expect(end.inUse?.key, "b");
+      expect(Settings.getAccount(), "b");
+      expect(Auth().loggedIn, isTrue);
+      expect(await header(), "Bearer tok-b");
+      expect(AccountRegistry.entryOf("c")?.slot, slotC);
+      expect(Settings.getSignedOut(slot: slotC), isTrue);
+      expect(Auth().signedInAccounts(), {"a", "b"});
+      // Waits for the rest of the cleanup.
+      expect(await _within(Auth().switchTo("c")), AccountSwitch.signedOut);
+      expect(tokenIn(slotC), isNull);
+      await _within(Auth().deletionsForTest);
+      expect(Settings.getSlotsToDelete(), isEmpty, reason: "nothing deleted");
+      expect(tokenIn(slotOf("a")), "tok-a");
+    });
+
+    test("takes an account whose refresh fails, without a second refresh, "
+        "when no other is left", () async {
+      grants["a"] = () => _expiredTokens("tok-a", "a");
+      await login("a");
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b");
+      refreshes["a"] = () => http.Response("down", 503);
+      refreshes["b"] = () => oauthError("invalid_grant");
+      final ended = Auth().sessionEnds.first;
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+
+      expect((await _within(ended)).inUse?.key, "a");
+      expect(Settings.getAccount(), "a");
+      expect(Auth().loggedIn, isTrue);
+      expect(
+          server.tokenRequests.where((r) => r["refresh_token"] == "refresh-tok-a"),
+          hasLength(1));
+    });
+
+    test("without another signed-in account shows the login screen",
+        () async {
+      grants["a"] = () => _expiredTokens("tok-a", "a");
+      await login("a");
+      refreshes["a"] = () => oauthError("invalid_grant");
+      final ended = Auth().sessionEnds.first;
+
+      expect(await _within(Auth().getHeaders()), isEmpty);
+
+      final end = await _within(ended);
+      expect(end.ended.key, "a");
+      expect(end.inUse, isNull);
+      expect(Auth().loggedIn, isFalse);
+      expect(AccountRegistry.entryOf("a"), isNotNull);
+    });
+
+    test("ends within its bounds while requests wait for the refresh and a "
+        "switch is asked for", () async {
+      await login("a");
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b");
+      refreshes["b"] = () => oauthError("invalid_grant");
+      server.holdToken = Completer<void>();
+
+      final first = Auth().getHeaders();
+      await _until(() => server.tokenRequests.length == 3);
+      final second = Auth().getHeaders();
+      server.holdToken!.complete();
+      await expectLater(_within(first), throwsA(_cancelled));
+      final switched = Auth().switchTo("a");
+
+      await expectLater(_within(second), throwsA(_cancelled));
+      expect(await _within(switched), AccountSwitch.switched);
+      expect(Settings.getAccount(), "a");
+      expect(await header(), "Bearer tok-a");
+    });
+
+    test("forgets its live certificate before another account takes over, "
+        "and unmounts its tabs until then", () async {
+      await login("a");
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b");
+      grants["c"] = () => _expiredTokens("tok-c", "c");
+      await login("c");
+      refreshes["c"] = () => oauthError("invalid_grant");
+      final certificate = [
+        ClientCertificates.keyKeyOf("c"),
+        ClientCertificates.certKeyOf("c"),
+      ];
+      for (final key in certificate) {
+        store.data[key] = "pem";
+      }
+      // The fallback stops at b's refresh.
+      final heldB = Completer<void>();
+      addTearDown(() => heldB.isCompleted ? null : heldB.complete());
+      final answer = server.onToken!;
+      server.onToken = (form) async {
+        if (form["refresh_token"] == "refresh-tok-b") await heldB.future;
+        return answer(form);
+      };
+      final seen = <bool>[];
+      void record() => seen.add(Auth().fallingBack);
+      Auth().addListener(record);
+      addTearDown(() => Auth().removeListener(record));
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      expect(Auth().fallingBack, isTrue);
+      await _until(() => server.tokenRequests
+          .any((r) => r["refresh_token"] == "refresh-tok-b"));
+
+      expect(Settings.getAccount(), "c", reason: "not switched yet");
+      expect(store.data.keys, isNot(contains(anyOf(certificate))));
+      expect(Auth().fallingBack, isTrue);
+      heldB.complete();
+      await _within(Auth().fallbacksForTest);
+
+      expect(Settings.getAccount(), "b");
+      expect(Auth().fallingBack, isFalse);
+      expect(seen.first, isTrue);
+      expect(seen.last, isFalse);
+    });
+
+    test("ends at its bound with the login screen, and a switch it no "
+        "longer wants does not happen", () async {
+      Auth.loginTimeout = const Duration(milliseconds: 300);
+      Auth.tokenRefreshTimeout = const Duration(seconds: 2);
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b");
+      grants["c"] = () => _expiredTokens("tok-c", "c");
+      await login("c");
+      refreshes["c"] = () => oauthError("invalid_grant");
+      final heldB = Completer<void>();
+      addTearDown(() => heldB.isCompleted ? null : heldB.complete());
+      final answer = server.onToken!;
+      server.onToken = (form) async {
+        if (form["refresh_token"] == "refresh-tok-b") await heldB.future;
+        return answer(form);
+      };
+      final ended = Auth().sessionEnds.first;
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      final end = await _within(ended);
+
+      expect(end.ended.key, "c");
+      expect(end.inUse, isNull);
+      expect(Auth().loggedIn, isFalse);
+      expect(Auth().fallingBack, isFalse);
+      expect(AccountRegistry.entryOf("c"), isNotNull);
+      // b's refresh answers now, after the bound.
+      heldB.complete();
+      await _within(Auth().fallbacksForTest);
+      expect(Settings.getAccount(), "c");
+      expect(Auth().loggedIn, isFalse);
+    });
+
+    test("does not keep a login waiting past the login bound", () async {
+      Auth.loginTimeout = const Duration(milliseconds: 400);
+      Auth.tokenRefreshTimeout = const Duration(seconds: 1);
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b");
+      grants["c"] = () => _expiredTokens("tok-c", "c");
+      await login("c");
+      refreshes["c"] = () => oauthError("invalid_grant");
+      final heldB = Completer<void>();
+      addTearDown(() => heldB.isCompleted ? null : heldB.complete());
+      final answer = server.onToken!;
+      server.onToken = (form) async {
+        if (form["refresh_token"] == "refresh-tok-b") await heldB.future;
+        return answer(form);
+      };
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      await _until(() => server.tokenRequests
+          .any((r) => r["refresh_token"] == "refresh-tok-b"));
+      await login("d");
+
+      expect(Settings.getAccount(), "d");
+      expect(Auth().loggedIn, isTrue);
+      expect(await header(), "Bearer tok-d");
+    });
+
+    test("past its bound leaves the account lock at once, also with more "
+        "accounts whose refresh hangs", () async {
+      Auth.loginTimeout = const Duration(milliseconds: 300);
+      for (final user in ["a", "b", "c"]) {
+        grants[user] = () => _expiredTokens("tok-$user", user);
+        await login(user);
+      }
+      refreshes["c"] = () => oauthError("invalid_grant");
+      // a's and b's refreshes answer only after the test.
+      final held = Completer<void>();
+      addTearDown(() => held.isCompleted ? null : held.complete());
+      final answer = server.onToken!;
+      server.onToken = (form) async {
+        final token = form["refresh_token"];
+        if (token == "refresh-tok-a" || token == "refresh-tok-b") {
+          await held.future;
+        }
+        return answer(form);
+      };
+      final ended = Auth().sessionEnds.first;
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      expect((await _within(ended)).inUse, isNull);
+      expect(Auth().loggedIn, isFalse);
+
+      // From the login screen, while b's refresh still hangs.
+      await Auth()
+          .login("d", "pw")
+          .timeout(const Duration(seconds: 1));
+      expect(Settings.getAccount(), "d");
+      expect(
+          server.tokenRequests.where((r) => r["refresh_token"] == "refresh-tok-a"),
+          isEmpty,
+          reason: "no candidate after the bound");
+    });
+
+    test("past its bound while a switch is about to commit does not switch",
+        () async {
+      Auth.loginTimeout = const Duration(milliseconds: 300);
+      await login("b");
+      grants["c"] = () => _expiredTokens("tok-c", "c");
+      await login("c");
+      refreshes["c"] = () => oauthError("invalid_grant");
+      final commit = Completer<void>();
+      final reached = Completer<void>();
+      Auth.beforeSwitchCommitForTest = () async {
+        if (!reached.isCompleted) reached.complete();
+        await commit.future;
+      };
+      addTearDown(() => Auth.beforeSwitchCommitForTest = null);
+      final ends = <SessionEnd>[];
+      final subscription = Auth().sessionEnds.listen(ends.add);
+      addTearDown(subscription.cancel);
+      final epoch = AccountEpoch.current;
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      await _within(reached.future);
+      await _until(() => !Auth().loggedIn);
+      final atBound = AccountEpoch.current;
+      commit.complete();
+      await _within(Auth().fallbacksForTest);
+      await pumpEventQueue();
+
+      expect(Settings.getAccount(), "c");
+      expect(Auth().loggedIn, isFalse);
+      expect(AccountEpoch.current, atBound, reason: "no commit after the bound");
+      expect(atBound, greaterThan(epoch));
+      expect(ends.map((e) => (e.ended.key, e.inUse)), [("c", null)]);
+    });
+
+    test("leaves the account in use to a switch that took over meanwhile",
+        () async {
+      grants["a"] = () => _expiredTokens("tok-a", "a");
+      await login("a");
+      await login("b");
+      grants["c"] = () => _expiredTokens("tok-c", "c");
+      await login("c");
+      refreshes["c"] = () => oauthError("invalid_grant");
+      final heldA = Completer<void>();
+      final answer = server.onToken!;
+      server.onToken = (form) async {
+        if (form["refresh_token"] == "refresh-tok-a") await heldA.future;
+        return answer(form);
+      };
+      var ends = 0;
+      final subscription = Auth().sessionEnds.listen((_) => ends++);
+      addTearDown(subscription.cancel);
+
+      // Holds the account lock while it refreshes a.
+      final switching = Auth().switchTo("a");
+      await _until(() => server.tokenRequests
+          .any((r) => r["refresh_token"] == "refresh-tok-a"));
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      heldA.complete();
+      expect(await _within(switching), AccountSwitch.switched);
+      final epoch = AccountEpoch.current;
+      await _within(Auth().fallbacksForTest);
+      await pumpEventQueue();
+
+      expect(AccountEpoch.current, epoch, reason: "no second switch");
+      expect(ends, 0);
+      expect(Settings.getAccount(), "a");
+      expect(await header(), "Bearer refreshed-a");
+      expect(Auth().accounts.map((a) => (a.key, a.signedIn)),
+          containsAll([("b", true), ("c", false)]));
+    });
+  });
+
+  group("the outage mark", () {
+    test("goes with a switch to another platform and stays with one on the "
+        "same", () async {
+      await login("a");
+      await login("c");
+      await login("b", PlatformConfig.smartador);
+      expect(await _within(Auth().switchTo("a")), AccountSwitch.switched);
+      ApiAvailableService.setUnreachableForTest(true);
+
+      expect(await _within(Auth().switchTo("c")), AccountSwitch.switched);
+      expect(ApiAvailableService.isPlatformUnreachable, isTrue);
+
+      expect(await _within(Auth().switchTo("smartador:b")),
+          AccountSwitch.switched);
+      expect(ApiAvailableService.isPlatformUnreachable, isFalse);
+    });
+
+    test("goes with the fallback of a logout to another platform, whatever "
+        "the login choice", () async {
+      await login("a");
+      await login("b", PlatformConfig.smartador);
+      await Settings.setLoginPlatform(PlatformConfig.optimise);
+      ApiAvailableService.setUnreachableForTest(true);
+
+      expect(await _within(Auth().logoutActive()), "a");
+
+      expect(ApiAvailableService.isPlatformUnreachable, isFalse);
+    });
+
+    test("stays with the fallback of a logout on the same platform, whatever "
+        "the login choice", () async {
+      await login("a");
+      await login("c");
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      ApiAvailableService.setUnreachableForTest(true);
+
+      expect(await _within(Auth().logoutActive()), "a");
+
+      expect(ApiAvailableService.isPlatformUnreachable, isTrue);
+    });
+
+    test("goes with the fallback of a logout to an account whose refresh "
+        "failed, on another platform, whatever the login choice", () async {
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b", PlatformConfig.smartador);
+      await login("a", PlatformConfig.optimise);
+      refreshes["b"] = () => http.Response("down", 503);
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      ApiAvailableService.setUnreachableForTest(true);
+
+      expect(await _within(Auth().logoutActive()), "smartador:b");
+
+      expect(server.tokenRequests.where((r) => r["refresh_token"] == "refresh-tok-b"),
+          hasLength(1),
+          reason: "refused first, then taken without a refresh");
+      expect(ApiAvailableService.isPlatformUnreachable, isFalse);
+    });
+
+    for (final (login: loginPlatform, dropped: dropped) in [
+      (login: PlatformConfig.optimise, dropped: true),
+      (login: PlatformConfig.smartador, dropped: false),
+    ]) {
+      final verb = dropped ? "goes" : "stays";
+      test("$verb with the last logout when the login screen shows "
+          "${loginPlatform.id}", () async {
+        await login("b", PlatformConfig.smartador);
+        await Settings.setLoginPlatform(loginPlatform);
+        ApiAvailableService.setUnreachableForTest(true);
+
+        expect(await _within(Auth().logoutActive()), isNull);
+
+        expect(Auth().loggedIn, isFalse);
+        expect(ApiAvailableService.isPlatformUnreachable, !dropped);
+      });
+
+      test("$verb with a refused session of the last account when the login "
+          "screen shows ${loginPlatform.id}", () async {
+        await login("b", PlatformConfig.smartador);
+        await Settings.setLoginPlatform(loginPlatform);
+        ApiAvailableService.setUnreachableForTest(true);
+
+        await _within(Auth().onLogoutForTest());
+
+        expect(Auth().loggedIn, isFalse);
+        expect(ApiAvailableService.isPlatformUnreachable, !dropped);
+      });
+    }
+
+    test("goes with the fallback after a refused session to another "
+        "platform, and stays with one on the same", () async {
+      await login("b", PlatformConfig.smartador);
+      await login("c", PlatformConfig.optimise);
+      await login("a", PlatformConfig.optimise);
+      ApiAvailableService.setUnreachableForTest(true);
+
+      await _within(Auth().onLogoutForTest());
+      expect(Settings.getAccount(), "c");
+      expect(ApiAvailableService.isPlatformUnreachable, isTrue);
+
+      await _within(Auth().onLogoutForTest());
+      expect(Settings.getAccount(), "smartador:b");
+      expect(ApiAvailableService.isPlatformUnreachable, isFalse);
+    });
+  });
+
+  group("live values", () {
+    test("a switch keeps the client certificates of the accounts still "
+        "signed in, a logout deletes only its own", () async {
+      await login("a");
+      await login("b", PlatformConfig.smartador);
+      final keys = {
+        for (final account in ["a", "smartador:b"])
+          account: [
+            ClientCertificates.keyKeyOf(account),
+            ClientCertificates.certKeyOf(account)
+          ],
+      };
+      for (final key in keys.values.expand((k) => k)) {
+        store.data[key] = "pem";
+      }
+
+      expect(await _within(Auth().switchTo("a")), AccountSwitch.switched);
+      expect(await _within(Auth().switchTo("smartador:b")),
+          AccountSwitch.switched);
+      expect(store.data.keys, containsAll(keys.values.expand((k) => k)));
+
+      expect(await _within(Auth().logoutActive()), "a");
+      await _within(Auth().deletionsForTest);
+
+      expect(store.data.keys, containsAll(keys["a"]!));
+      for (final key in keys["smartador:b"]!) {
+        expect(store.data.keys, isNot(contains(key)));
+      }
+    });
+
+    test("the end of a fallback at its bound closes a connection set up "
+        "meanwhile", () async {
+      AppHttpClientAdapter.testOverride = FakeBackend();
+      LiveValues.cloudBrokerUrl = () => "ssl://broker.test:28888";
+      addTearDown(() {
+        LiveValues.cloudBrokerUrl = () => null;
+        AppHttpClientAdapter.testOverride = null;
+      });
+      Auth.loginTimeout = const Duration(milliseconds: 300);
+      grants["b"] = () => _expiredTokens("tok-b", "b");
+      await login("b");
+      grants["c"] = () => _expiredTokens("tok-c", "c");
+      await login("c");
+      refreshes["c"] = () => oauthError("invalid_grant");
+      final held = Completer<void>();
+      addTearDown(() => held.isCompleted ? null : held.complete());
+      final answer = server.onToken!;
+      server.onToken = (form) async {
+        if (form["refresh_token"] == "refresh-tok-b") await held.future;
+        return answer(form);
+      };
+      final ended = Auth().sessionEnds.first;
+
+      await expectLater(_within(Auth().getHeaders()), throwsA(_cancelled));
+      final handle = LiveValues.instance.watch(DeviceInstance("d1", "d1-local",
+          "d1", null, "type-1", false, "owner", "d1",
+          DeviceConnectionStatus.online));
+      addTearDown(handle.release);
+      expect(LiveValues.instance.hasConnection(LiveValues.cloudRoute), isTrue);
+
+      await _within(ended);
+      expect(LiveValues.instance.hasConnection(LiveValues.cloudRoute), isFalse);
+    });
+
+    test("a switch closes the connections of the account it leaves",
+        () async {
+      // The certificate request answers 404, so nothing connects.
+      AppHttpClientAdapter.testOverride = FakeBackend();
+      LiveValues.cloudBrokerUrl = () => "ssl://broker.test:28888";
+      addTearDown(() {
+        LiveValues.cloudBrokerUrl = () => null;
+        AppHttpClientAdapter.testOverride = null;
+      });
+      await login("a");
+      await login("b", PlatformConfig.smartador);
+      final handle = LiveValues.instance.watch(DeviceInstance("d1", "d1-local",
+          "d1", null, "type-1", false, "owner", "d1",
+          DeviceConnectionStatus.online));
+      addTearDown(handle.release);
+      expect(LiveValues.instance.hasConnection(LiveValues.cloudRoute), isTrue);
+
+      expect(await _within(Auth().switchTo("a")), AccountSwitch.switched);
+
+      expect(LiveValues.instance.hasConnection(LiveValues.cloudRoute), isFalse);
+    });
   });
 
   test("an account key without an entry reads no slot once others are "

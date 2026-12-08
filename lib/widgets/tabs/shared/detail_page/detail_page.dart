@@ -49,6 +49,7 @@ import 'package:mobile_app/widgets/shared/delay_circular_progress_indicator.dart
 import 'package:mobile_app/widgets/shared/entity_leading_icon.dart';
 import 'package:mobile_app/widgets/shared/favorize_button.dart';
 import 'package:mobile_app/widgets/shared/grouped_list_tile.dart';
+import 'package:mobile_app/widgets/shared/no_permission.dart';
 import 'package:mobile_app/widgets/shared/sectioned_list_view.dart';
 import 'package:mobile_app/widgets/shared/toast.dart';
 import 'package:mobile_app/widgets/tabs/shared/state_time.dart';
@@ -91,7 +92,17 @@ class _DetailPageState extends State<DetailPage> with ResumeRefreshMixin {
       }
     }
     WidgetsBinding.instance.addPostFrameCallback((_) => _notifyEntity());
-    AppState().loadStates(widget._device == null ? [] : [widget._device!], widget._group == null ? [] : [widget._group!]);
+    final device = widget._device;
+    // loadStates asks nothing for a device it takes as offline, so that state
+    // is asked again first instead of trusting the one the list loaded.
+    if (device != null && device.connection_state == DeviceConnectionStatus.offline) {
+      try {
+        await AppState().refreshConnectionStates([device]);
+      } catch (e, s) {
+        ErrorReporter.log("Could not refresh the connection state", e, s);
+      }
+    }
+    await AppState().loadStates(device == null ? [] : [device], widget._group == null ? [] : [widget._group!]);
   }
 
   /// Signals only this page's device/group so its widgets rebuild without
@@ -201,6 +212,7 @@ class _DetailPageState extends State<DetailPage> with ResumeRefreshMixin {
   /// The value of a row without a control. An on/off reading is text, not the
   /// power icon, which is for the switch that acts on it.
   Widget _readOnlyValue(DeviceState element, FunctionConfig config, String unit, BuildContext context, BinaryRole? role) {
+    if (element.readRefused) return const NoPermissionValue();
     const style = TextStyle(fontSize: 18, fontWeight: FontWeight.bold);
     if (isOnOffReading(element.functionId)) return Text(binaryValueText(role, element.value), style: style);
     return config.displayValue(element.value, context) ?? Text(formatValueWithUnit(element.value, unit), style: style);
@@ -239,10 +251,12 @@ class _DetailPageState extends State<DetailPage> with ResumeRefreshMixin {
         rows = deviceGroup.shownStates;
       }
 
-      // Cards take what belongs together; the rows they cover are left out below.
+      // Without permission to send commands the page shows readings only.
       final isGroup = deviceGroup != null;
-      final light = lightCardOf(rows, states, isGroup: isGroup);
-      final climates = climateCardsOf(rows, states, isGroup: isGroup);
+      final controllable = device != null ? mayControlDevice(device) : mayControlGroup(deviceGroup!);
+      // Cards take what belongs together; the rows they cover are left out below.
+      final light = controllable ? lightCardOf(rows, states, isGroup: isGroup) : null;
+      final climates = controllable ? climateCardsOf(rows, states, isGroup: isGroup) : const <ClimateCardModel>[];
       final covered = <DeviceState>{...?light?.covered, for (final c in climates) ...c.covered};
 
       final connectionStatus = device?.connection_state;
@@ -374,7 +388,9 @@ class _DetailPageState extends State<DetailPage> with ResumeRefreshMixin {
         // keeps its controls as rows of their own instead of acting for them.
         final unknownSwitch =
             isOnOffReading(element.functionId) && onOffReadingOf(element.value) == OnOffReading.unknown;
-        if (controllingFunctions != null &&
+        if (controllable &&
+            !element.readRefused &&
+            controllingFunctions != null &&
             !unknownSwitch &&
             functionConfig.getRelatedControllingFunction(element.value) != null) {
           controllingStates = controllingFunctions.expand((f) => element.controlsFor(states, f)).toList();
@@ -484,7 +500,8 @@ class _DetailPageState extends State<DetailPage> with ResumeRefreshMixin {
         }
       }
 
-      for (var element in rows.where((element) => element.isControlling && !markedControllingStates.contains(element))) {
+      for (var element in rows.where((element) =>
+          controllable && element.isControlling && !markedControllingStates.contains(element))) {
         var functionConfig = functionConfigs[element.functionId];
         final label = detailLabel(element, rows, device, states: states, isGroup: isGroup);
 
@@ -522,13 +539,19 @@ class _DetailPageState extends State<DetailPage> with ResumeRefreshMixin {
             rowKey: _rowKey(element),
             tile: ListTile(
               title: Text(label.title),
-              onTap: device == null || element.value is! num
-                  ? null
-                  : () => Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => Chart(element),
-                      )),
+              // The row opens the dialog of a control that takes an input. A
+              // control without one acts only through its button.
+              onTap: controlTakesInput(element)
+                  ? (unavailability != null || element.transitioning
+                      ? null
+                      : () => _performAction(connectionStatus, context, element, states))
+                  : device == null || element.value is! num
+                      ? null
+                      : () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (context) => Chart(element),
+                          )),
               subtitle: label.subtitle.isEmpty ? null : Text(label.subtitle),
               trailing: element.transitioning
                   ? Container(padding: const EdgeInsets.only(right: 12), child: const DelayedCircularProgressIndicator())

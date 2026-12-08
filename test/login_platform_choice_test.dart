@@ -38,9 +38,10 @@ void main() {
   /// Calls the button's handler outside the fake zone, where the settings
   /// write it starts can complete.
   Future<void> press(WidgetTester tester, String key) async {
-    final button = tester.widget<ElevatedButton>(find.byKey(ValueKey(key)));
+    final card = tester.widget<InkWell>(
+        find.descendant(of: find.byKey(ValueKey(key)), matching: find.byType(InkWell)));
     await tester.runAsync(() async {
-      button.onPressed!();
+      card.onTap!();
       await Future<void>.delayed(const Duration(milliseconds: 50));
     });
     await tester.pump();
@@ -59,8 +60,8 @@ void main() {
     await pumpGolden(tester, const Home(), dark: false);
 
     expect(find.text("Choose your platform"), findsOneWidget);
-    expect(find.text("OPTIMISE"), findsOneWidget);
-    expect(find.text("smartador"), findsOneWidget);
+    expect(find.byKey(const ValueKey("platform-optimise")), findsOneWidget);
+    expect(find.byKey(const ValueKey("platform-smartador")), findsOneWidget);
     expect(find.byType(TextFormField), findsNothing);
     expect(find.text("Sign in with a code"), findsNothing);
 
@@ -68,7 +69,7 @@ void main() {
 
     expect(Settings.getLoginPlatform(), same(PlatformConfig.smartador));
     expect(find.text("Choose your platform"), findsNothing);
-    expect(find.text("Platform: smartador"), findsOneWidget);
+    expect(find.byKey(const ValueKey("selected-platform-smartador")), findsOneWidget);
     expect(find.byType(TextFormField), findsNWidgets(2));
     expect(find.text("Sign in with a code"), findsOneWidget);
 
@@ -81,7 +82,7 @@ void main() {
     await press(tester, "platform-optimise");
 
     expect(Settings.getLoginPlatform(), same(PlatformConfig.optimise));
-    expect(find.text("Platform: OPTIMISE"), findsOneWidget);
+    expect(find.byKey(const ValueKey("selected-platform-optimise")), findsOneWidget);
     expect(find.byType(TextFormField), findsNWidgets(2));
   });
 }

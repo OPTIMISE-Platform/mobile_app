@@ -200,24 +200,12 @@ void main() {
   });
 
   group("the account key", () {
-    test("is the plain sub on optimise", () async {
-      await Settings.setLoginPlatform(PlatformConfig.optimise);
-      expect(Settings.accountKeyOf("sub-1"), "sub-1");
+    test("is the plain sub on optimise", () {
+      expect(PlatformConfig.optimise.accountKey("sub-1"), "sub-1");
     });
 
-    test("carries the platform elsewhere", () async {
-      await Settings.setLoginPlatform(PlatformConfig.smartador);
-      expect(Settings.accountKeyOf("sub-1"), "smartador:sub-1");
-    });
-
-    test("is the plain sub without a choice, as before it existed", () {
-      expect(Settings.accountKeyOf("sub-1"), "sub-1");
-    });
-
-    test("follows the login choice, not the account in use", () async {
-      await Settings.setAccount("sub-1");
-      await Settings.setLoginPlatform(PlatformConfig.smartador);
-      expect(Settings.accountKeyOf("sub-2"), "smartador:sub-2");
+    test("carries the platform elsewhere", () {
+      expect(PlatformConfig.smartador.accountKey("sub-1"), "smartador:sub-1");
     });
   });
 

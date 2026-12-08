@@ -104,6 +104,19 @@ void main() {
     expect(server.discoveries, 2);
   });
 
+  test("another platform chosen while signed out drops the outage mark, the "
+      "same one keeps it", () async {
+    await Auth().selectPlatform(PlatformConfig.optimise);
+    ApiAvailableService().markPlatformUnreachable();
+
+    await Auth().selectPlatform(PlatformConfig.optimise);
+    expect(ApiAvailableService.isPlatformUnreachable, isTrue);
+
+    await Auth().selectPlatform(PlatformConfig.smartador);
+    expect(ApiAvailableService.isPlatformUnreachable, isFalse);
+    expect(ApiAvailableService.rechecking, isFalse);
+  });
+
   test("the platform cannot change while signed in", () async {
     await Auth().selectPlatform(PlatformConfig.optimise);
     await _within(Auth().login("user", "pw"));

@@ -27,11 +27,13 @@ import 'package:mobile_app/config/functions/function_config.dart';
 import 'package:mobile_app/models/device_command.dart';
 import 'package:mobile_app/models/device_group.dart';
 import 'package:mobile_app/models/device_instance.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/device_commands.dart';
 import 'package:mobile_app/shared/device_controls.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
 import 'package:mobile_app/shared/isar.dart';
+import 'package:mobile_app/shared/unavailability.dart';
 import 'package:mobile_app/widgets/tabs/shared/detail_page/detail_page.dart';
 import 'package:mobile_app/widgets/tabs/shared/device_state_action.dart';
 
@@ -141,6 +143,7 @@ class NativePipe {
       await AccountDb.followSignal();
       await Auth().follow(AccountDb.followed!);
       if (AccountDb.activeSlot == before) return;
+      AccountPermissions.instance.forget();
       final state = AppState();
       state.clearDeviceData();
       state.clearNetworkData();
@@ -222,6 +225,15 @@ class NativePipe {
 
   /// The device or group of an entry's id fields, looked up once per call in
   /// [cache].
+  /// The target of a command, refused when the account may not control it,
+  /// for a control added while it could.
+  static Future<_Target> _commandTargetOf(Map<String, dynamic> raw) async {
+    final target = await _targetOf(raw, {});
+    final allowed = target.isGroup ? mayControlGroup(target.group!) : mayControlDevice(target.device!);
+    if (!allowed) throw "The account may not control this device";
+    return target;
+  }
+
   static Future<_Target> _targetOf(Map<String, dynamic> raw, Map<String, _Target> cache) async {
     final groupId = raw['groupId'] as String?;
     final deviceId = raw['deviceId'] as String?;
@@ -240,6 +252,9 @@ class NativePipe {
   static Future<List<Map<String, dynamic>>> _listControls() async {
     await _ensureMetadata();
     await _ensureNetworks();
+    // From what is known, so gateway controls are listed at once without the
+    // internet: unknown lists every control, and the check runs meanwhile.
+    unawaited(AccountPermissions.instance.ensureChecked());
     final db = _db();
     final devices = await db.deviceInstances.where().findAll();
     await _ensureTypes(devices.map((d) => d.device_type_id));
@@ -247,13 +262,14 @@ class NativePipe {
     final controls = <Map<String, dynamic>>[];
     for (final device in devices) {
       final type = deviceTypes[device.device_type_id];
-      if (type == null) continue;
+      if (type == null || !mayControlDevice(device)) continue;
       device.prepareStates(type);
       for (final entry in deviceControlEntries(device.states, thermostat: deviceIsThermostat(device))) {
         controls.add(controlEntryJson(entry, null));
       }
     }
     for (final group in await db.deviceGroups.where().findAll()) {
+      if (!mayControlGroup(group)) continue;
       group.prepareStates();
       for (final entry in groupControlEntries(group.shownStates, group.states, thermostat: groupIsThermostats(group))) {
         controls.add(controlEntryJson(entry, null));
@@ -278,7 +294,7 @@ class NativePipe {
     final newState = raw['value'];
     if (newState is! bool) throw "A toggle needs a boolean";
     final entry = DeviceState.fromJson(raw);
-    final target = await _targetOf(raw, {});
+    final target = await _commandTargetOf(raw);
     final controllingFunction = functionConfigs[dotenv.env['FUNCTION_GET_ON_OFF_STATE']]?.getRelatedControllingFunction(!newState);
     if (controllingFunction == null) throw "Found no controlling function, check device type!";
     final List<DeviceState> controllingStates;
@@ -310,7 +326,7 @@ class NativePipe {
     final requested = raw['value'];
     if (requested is! num) throw "A value control needs a number";
     final entry = DeviceState.fromJson(raw);
-    final target = await _targetOf(raw, {});
+    final target = await _commandTargetOf(raw);
     final reading = readingForEntry(entry, _aspectIdsOf(raw), target.states, isGroup: target.isGroup);
     if (reading == null) throw "Found no reading for the control, check device type!";
     final control = controlOfReading(reading, target.states, isGroup: target.isGroup);

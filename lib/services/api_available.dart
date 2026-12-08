@@ -108,7 +108,9 @@ class ApiAvailableService {
   /// or broken endpoint must not cut the app off. No probe in the local mode.
   Future<void> confirmUnreachable({int? observedAt}) async {
     if (_unreachable.value || _localMode) return;
-    if (!await _probe()) markPlatformUnreachable(observedAt: observedAt);
+    // Taken before the probe, which a platform change may outlive.
+    final at = observedAt ?? _epoch;
+    if (!await _probe()) markPlatformUnreachable(observedAt: at);
   }
 
   /// Probes the platform while it is marked unreachable and clears the mark
@@ -120,8 +122,22 @@ class ApiAvailableService {
       _stopRechecks();
       return;
     }
+    final epoch = _epoch;
     _startRechecks();
-    if (await _probe()) _markReachable();
+    // A probe of the platform in use before a change says nothing about the
+    // mark of the one in use now.
+    if (await _probe() && epoch == _epoch) _markReachable();
+  }
+
+  /// Forgets the outage mark of the previous platform, its rechecks, and the
+  /// observations and probes made before. Tells the listeners of
+  /// [platformUnreachable], not those of [platformFound], which reload.
+  void platformChanged() {
+    _stopRechecks();
+    _probing = null;
+    _epoch++;
+    if (_unreachable.value) _logger.i("Outage mark dropped: the platform changed");
+    _unreachable.value = false;
   }
 
   /// Called for every failed request of the app's Dio instances.
@@ -175,9 +191,16 @@ class ApiAvailableService {
   }
 
   /// One probe at a time; concurrent callers share its result.
-  Future<bool> _probe() => _probing ??= _runProbe().whenComplete(() {
-        _probing = null;
-      });
+  Future<bool> _probe() {
+    final running = _probing;
+    if (running != null) return running;
+    late final Future<bool> probe;
+    // Only its own: [platformChanged] may have started another meanwhile.
+    probe = _runProbe().whenComplete(() {
+      if (identical(_probing, probe)) _probing = null;
+    });
+    return _probing = probe;
+  }
 
   /// The platform is reachable when the auth server serves its discovery
   /// document and the API host answers with anything but a gateway error.

@@ -37,6 +37,7 @@ import 'package:mobile_app/shared/unavailability.dart';
 
 import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/widgets/shared/entity_leading_icon.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/widgets/shared/favorize_button.dart';
 import 'package:mobile_app/widgets/shared/grouped_list_tile.dart';
 import 'package:mobile_app/widgets/shared/slice_position.dart';
@@ -65,10 +66,11 @@ class GroupListItem extends StatelessWidget {
   }
 
   /// The reading the row switches and the control it switches through, or
-  /// null when the row has no switch: the group is unavailable, or no single
-  /// shown reading and control go with each other.
+  /// null when the row has no switch: the group is unavailable, the account
+  /// may not control it, or no single shown reading and control go with each
+  /// other.
   ({DeviceState reading, DeviceState control})? _switchOf() {
-    if (groupUnavailability(_group) != null) return null;
+    if (groupUnavailability(_group) != null || !mayControlGroup(_group)) return null;
     final readings = _group.shownStates
         .where((s) => isSwitchableOnOff(s, _group.states, isGroup: true))
         .toList(growable: false);
@@ -118,7 +120,7 @@ class GroupListItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-        listenable: _group.stateNotifier,
+        listenable: Listenable.merge([_group.stateNotifier, AccountPermissions.instance]),
         builder: (context, child) {
       final unavailability = groupUnavailability(_group);
       final switchOf = _switchOf();

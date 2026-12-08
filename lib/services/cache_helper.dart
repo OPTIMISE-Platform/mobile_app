@@ -382,7 +382,11 @@ class CacheHelper {
   /// refreshed, and completes when those have ended. Arms no timer, since one
   /// does not survive the app being killed; start and resume call this instead.
   static Future<void> scheduleCacheUpdates() async {
-    if (isar == null || !Auth().loggedIn || Settings.getLocalMode()) {
+    // Not while another account takes over: the rows are the ended one's.
+    if (isar == null ||
+        !Auth().loggedIn ||
+        Auth().fallingBack ||
+        Settings.getLocalMode()) {
       return;
     }
     // Before any refresh: until this has run, the cached rows are the only

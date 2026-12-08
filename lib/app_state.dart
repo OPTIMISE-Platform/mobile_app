@@ -25,6 +25,7 @@ import 'package:mobile_app/mixins/network_mixin.dart';
 import 'package:mobile_app/mixins/notification_mixin.dart';
 import 'package:mobile_app/native_pipe.dart';
 import 'package:mobile_app/live/live_values.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/cache_helper.dart';
@@ -70,6 +71,8 @@ class AppState extends ChangeNotifier
     ApiAvailableService.platformUnreachable.addListener(notifyListeners);
     // The app bar shows the live outages below the platform banner.
     LiveValues.instance.outages.addListener(notifyListeners);
+    // Controls appear or go once the platform has said what the account may do.
+    AccountPermissions.instance.addListener(notifyListeners);
     ApiAvailableService.platformFound.listen((_) {
       // The recheck timer can fire in the background; the resume refreshes then.
       final lifecycle = WidgetsBinding.instance.lifecycleState;
@@ -97,6 +100,7 @@ class AppState extends ChangeNotifier
   void _refreshAsOnResume() {
     // Refused anyway; platformFound runs this once the platform is back.
     if (ApiAvailableService.isPlatformUnreachable) return;
+    unawaited(AccountPermissions.instance.refresh());
     unawaited(CacheHelper.scheduleCacheUpdates().catchError(
         (Object e, StackTrace s) =>
             ErrorReporter.log('Could not refresh cache', e, s)));
@@ -115,6 +119,8 @@ class AppState extends ChangeNotifier
 
     try {
       unawaited(initMessaging());
+      // init runs after every login and switch, so each account is asked.
+      unawaited(AccountPermissions.instance.refresh());
       // Not in the Future.wait below: a row wants its device's location on
       // the very first render, but nothing else needs to block init on it -
       // loadLocations() reports its own errors via ErrorReporter. Only when

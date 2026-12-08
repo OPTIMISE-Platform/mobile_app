@@ -50,12 +50,13 @@ The same choice as `DeviceCommandsService.runCommands`:
   pairing if one is stored. The host is that of the stored address, without
   its port and brackets (`gatewaySocketHost`); the port is the gateway's HTTP
   port, not the broker's.
-- Otherwise the platform: the broker in `LIVE_MQTT_URL` (`ssl://host:port`)
-  with the account's client certificate, topic
+- Otherwise the platform: the broker of the platform of the account in use
+  (`PlatformConfig.liveMqttUrl`, `ssl://host:port`, see
+  `docs/accounts-and-platforms.md`) with the account's client certificate, topic
   `event/<owner_id>/<local_id>/+`. The owner in the topic is the device's
   owner, so a device shared by another user works as long as the platform
-  grants the read right. Without `LIVE_MQTT_URL` such devices get no live
-  values.
+  grants the read right. On a platform without a live broker such devices get
+  no live values.
 
 The route of every watch is evaluated again when `AppState` notifies (a
 gateway pairing becomes known after the first watch) and on resume.
@@ -78,8 +79,10 @@ segment of its content (`json` or `plain-text`) and converts it from the
 characteristic of the content variable to the preferred characteristic of
 the function (`Settings.getFunctionPreferredCharacteristicId`), without one
 to the base characteristic of the function's concept: device-command answers
-a command without a characteristic in the base, so a loaded and a live value
-are in the same unit (a lamp's mired arrives as Kelvin). A function of an
+a command without a characteristic in the base, and a value loaded from the
+stored last values is converted the same way (`docs/device-commands.md`), so a
+loaded and a live value are in the same unit (a lamp's mired arrives as
+Kelvin). A function of an
 unknown concept, or a variable without a characteristic and no preference,
 keeps the raw value. Then the value is set, then `lastMessageTime`, then the
 native pipe is told, and the device notifies once. Setting the value first
@@ -124,9 +127,17 @@ One per account, in the secure storage:
   that leaves the hostname out is not asked on every connect.
 - A renewal that fails keeps the old certificate in use while it is valid.
 - A signing that ends after an account switch is discarded.
+- An account switch closes the live connections and keeps every certificate:
+  each account has its own, found again by its account key, so a switch back
+  connects without a new signing (`LiveValues.accountChanged`). A watch made
+  afterwards routes to the broker of the platform now in use.
 - A logout deletes the account's key and certificate without revoking
-  (`ClientCertificates.forget`); an account switch deletes those of every
-  other account (`forgetAllBut`).
+  (`ClientCertificates.forget`), with the deletion of its slot, unless the
+  account signed in again on another slot meanwhile. A refused renewal of the
+  refresh token deletes them too, also for an account that is not in use, in
+  the account in use before its fall back starts. The
+  wipe of a slot that changes hands deletes those of every account that is not
+  in the registry (`forgetAllBut`).
 
 ## Connections
 

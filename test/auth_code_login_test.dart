@@ -21,6 +21,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
+import 'package:mobile_app/live/client_certificate.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/settings.dart';
@@ -169,6 +170,53 @@ void main() {
     held.complete(tokens("by-code"));
     expect(await _within(login), isTrue);
     expect(Auth().loggingIn, isFalse);
+  });
+
+  test("tells while its session starts, where a cancel stops nothing, and "
+      "not for a refresh", () async {
+    store.put(credentials("valid"));
+    await _within(Auth().init());
+    // The sign-in waits for the cleanup of the session that ended, which
+    // waits for the lock of the live certificates.
+    final device = ClientCertificates.device;
+    addTearDown(() => ClientCertificates.device = device);
+    final held = Completer<void>();
+    ClientCertificates.device = () async {
+      await held.future;
+      throw StateError("no device");
+    };
+    unawaited(ClientCertificates.current());
+    final cleanup = Auth().onLogoutForTest();
+    final seen = <bool>[];
+    void record() => seen.add(Auth().codeSessionStarting);
+    Auth().addListener(record);
+    addTearDown(() => Auth().removeListener(record));
+
+    final login = codeLogin();
+    await _until(() => Auth().codeSessionStarting);
+    expect(Auth().codeSessionStarting, isTrue);
+    Auth().cancelCodeLogin();
+    expect(Auth().codeSessionStarting, isTrue, reason: "too late to stop");
+    held.complete();
+    expect(await _within(login), isTrue);
+    await _within(cleanup);
+
+    expect(Auth().codeSessionStarting, isFalse);
+    expect(seen, containsAllInOrder([true, false]));
+    expect(Auth().loggedIn, isTrue);
+    expect(storedToken(), "by-code");
+
+    // A refresh takes the lock that loggingIn reports, and sets nothing here.
+    store.put(credentials("old", validFor: const Duration(minutes: -1)));
+    await Auth().resetForTest();
+    await _within(Auth().init());
+    server.holdToken = Completer<void>();
+    final headers = Auth().getHeaders();
+    await _until(() => Auth().loggingIn);
+    expect(Auth().loggingIn, isTrue);
+    expect(Auth().codeSessionStarting, isFalse);
+    server.holdToken!.complete();
+    await _within(headers);
   });
 
   test("polls every 5 seconds without an interval, and 5 seconds slower "

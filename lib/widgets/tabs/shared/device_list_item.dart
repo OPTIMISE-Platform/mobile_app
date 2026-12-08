@@ -23,6 +23,8 @@ import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/config/functions/function_config.dart';
 import 'package:mobile_app/live/live_values.dart';
 import 'package:mobile_app/models/device_instance.dart';
+import 'package:mobile_app/models/device_state.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/services/haptic_feedback_proxy.dart';
 import 'package:mobile_app/services/settings.dart';
@@ -31,6 +33,7 @@ import 'package:mobile_app/widgets/shared/delay_circular_progress_indicator.dart
 import 'package:mobile_app/widgets/shared/entity_leading_icon.dart';
 import 'package:mobile_app/widgets/shared/favorize_button.dart';
 import 'package:mobile_app/widgets/shared/grouped_list_tile.dart';
+import 'package:mobile_app/widgets/shared/no_permission.dart';
 import 'package:mobile_app/widgets/shared/slice_position.dart';
 import 'package:mobile_app/widgets/shared/toast.dart';
 import 'package:mobile_app/widgets/tabs/sensors/switch_tile.dart';
@@ -95,16 +98,20 @@ class _DeviceListItemState extends State<DeviceListItem> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-        listenable: widget._device.stateNotifier,
+        listenable: Listenable.merge(
+            [widget._device.stateNotifier, AccountPermissions.instance]),
         builder: (context, child) {
       final device = widget._device;
       // Offline, or not served locally in local mode: the toggles, the expanded
       // ones included, send nothing.
       final unavailable = deviceUnavailability(device) != null;
       final List<Widget> trailingWidgets = [];
-      final filteredStates = device.states.where((element) =>
-          element.functionId == dotenv.env['FUNCTION_GET_ON_OFF_STATE'] &&
-          isSwitchableOnOff(element, device.states));
+      // An account the platform refuses commands gets no toggles at all.
+      final filteredStates = !mayControlDevice(device)
+          ? const <DeviceState>[]
+          : device.states.where((element) =>
+              element.functionId == dotenv.env['FUNCTION_GET_ON_OFF_STATE'] &&
+              isSwitchableOnOff(element, device.states));
       filteredStates.forEach((element) {
         trailingWidgets.add(Container(
           width: MediaQuery.textScalerOf(context).scale(50),
@@ -112,6 +119,8 @@ class _DeviceListItemState extends State<DeviceListItem> {
               EdgeInsets.only(left: MediaQuery.textScalerOf(context).scale(4)),
           child: element.transitioning
               ? const Center(child: DelayedCircularProgressIndicator())
+              : element.readRefused
+                  ? const Center(child: NoPermissionIcon())
               : element.value == null
                   ? const Center(
                       child: Tooltip(

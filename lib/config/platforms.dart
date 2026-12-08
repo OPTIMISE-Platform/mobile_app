@@ -24,7 +24,9 @@ class PlatformConfig {
     required this.realm,
     required this.clientId,
     required this.liveMqttUrl,
-  });
+    required this.logoAsset,
+    String? logoAssetDark,
+  }) : logoAssetDark = logoAssetDark ?? logoAsset;
 
   /// Stored in the settings and part of the account key; never change it.
   final String id;
@@ -38,6 +40,17 @@ class PlatformConfig {
   /// the platform offers none.
   final String? liveMqttUrl;
 
+  /// The wordmark shown on the platform choice, and the variant for dark
+  /// surfaces (the same file when the mark reads on both).
+  final String logoAsset;
+  final String logoAssetDark;
+
+  /// [apiUrl] without scheme and without the `api.` prefix, for display.
+  String get host {
+    final host = Uri.parse(apiUrl).host;
+    return host.startsWith('api.') ? host.substring(4) : host;
+  }
+
   static const optimise = PlatformConfig(
     id: 'optimise',
     name: 'OPTIMISE',
@@ -46,6 +59,8 @@ class PlatformConfig {
     realm: 'master',
     clientId: 'optimise_app',
     liveMqttUrl: 'ssl://certconnector.senergy.infai.org:28888',
+    logoAsset: 'assets/platforms/optimise.svg',
+    logoAssetDark: 'assets/platforms/optimise_dark.svg',
   );
 
   static const smartador = PlatformConfig(
@@ -56,6 +71,7 @@ class PlatformConfig {
     realm: 'master',
     clientId: 'optimise_app',
     liveMqttUrl: 'ssl://certconnector.smartador.com:28888',
+    logoAsset: 'assets/platforms/smartador.svg',
   );
 
   static const all = [optimise, smartador];

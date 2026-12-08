@@ -217,9 +217,16 @@ void main() {
       await login("a");
       await login("b", PlatformConfig.smartador);
       expect(await _within(Auth().switchTo("a")), AccountSwitch.switched);
-      // Keycloak ended a's session: the login screen shows.
+      // As after a start: b's credentials are not read yet.
+      await Auth().resetForTest();
+      await _within(Auth().init());
+      // Keycloak ended a's session while b's could not be read: the login
+      // screen shows instead of b.
+      store.readFails = true;
       await _within(Auth().onLogoutForTest());
+      store.readFails = false;
       expect(Auth().loggedIn, isFalse);
+      expect(Settings.getAccount(), "a");
       // Forgets what was discovered, so the login asks again and waits.
       await Auth().selectPlatform(PlatformConfig.optimise);
       final discoveries = server.discoveries;
@@ -433,8 +440,10 @@ void main() {
         "another signed-in account takes over and it stays known", () async {
       await login("a");
       await login("b");
-      await _within(Auth().onLogoutForTest());
-      expect(Auth().loggedIn, isFalse);
+      // Keycloak ended b's session, and the app ended before its fallback.
+      await Settings.setSignedOut(true, slot: slotOf("b"));
+      store.data.remove(Auth.credentialsKeyOf(slotOf("b")));
+      await Settings.setCredentialsStored(false, slot: slotOf("b"));
 
       await Auth().resetForTest();
       await _within(Auth().init());

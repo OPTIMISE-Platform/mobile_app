@@ -30,15 +30,30 @@ import 'sensor_switch_fixture.dart';
 
 /// Answers each read of the command batch with a value, and with a time only
 /// for the ids in [timed], as device-command does for a stored value. A group
-/// is given one too, which its card must not show.
+/// is given one too, which its card must not show. Last-values answers each
+/// device with its time in [stored].
 class _TimedBackend extends FakeBackend {
   final Set<String> timed;
+  final Map<String, String> stored;
 
-  _TimedBackend(this.timed);
+  _TimedBackend(this.timed, this.stored);
 
   @override
   Future<ResponseBody> fetch(RequestOptions options,
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (options.uri.path == '/db/v3/last-values') {
+      requests.add(options);
+      final columns = (jsonDecode(options.data as String) as List)
+          .cast<Map<String, dynamic>>();
+      return ResponseBody.fromString(
+          jsonEncode([
+            for (final c in columns) {'time': stored[c['deviceId']], 'value': true}
+          ]),
+          200,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType],
+          });
+    }
     if (options.uri.path != batchPath) {
       return super.fetch(options, requestStream, cancelFuture);
     }
@@ -75,22 +90,23 @@ void main() {
   testWidgets('sensor cards show when a device last sent, group cards do not',
       (tester) async {
     stateTimeClock = () => DateTime.utc(2026, 11, 6, 15, 59, 59);
-    final backend = _TimedBackend({'fan', 'hall'});
+    // The devices' readings come from last-values with their time; the group's
+    // through device-command.
+    final backend = _TimedBackend({'hall'}, {
+      'fan': '2026-11-06T15:47:59Z',
+      'lamp': '2026-11-06T13:59:59Z',
+    });
     backend.serveJson('GET', devicesPath, 200, [
       deviceJson('fan', 'Bathroom fan', deviceTypeId: 'plug'),
       deviceJson('lamp', 'Desk lamp', deviceTypeId: 'plug'),
     ]);
     backend.serveJson('POST', '/db/v3/queries', 200, [[]]);
-    // The lamp's answer has no time, so the page asks the platform for it.
-    backend.serveJson('POST', '/db/v3/last-values', 200, [
-      {'time': '2026-11-06T13:59:59Z', 'value': true}
-    ]);
     serveGoldenBackend(backend);
     await warmUpMgwStorage(tester);
     registerOnOffFunctions();
     AppState().deviceTypes['plug'] = plugType('plug');
-    // The platform is asked only for event services; a request service was
-    // just answered by the device itself.
+    // Last-values serves event services; a request service is asked through
+    // device-command, as the device answers it itself.
     AppState()
         .deviceTypes['plug']!
         .services
@@ -119,10 +135,11 @@ void main() {
     final lastValues = backend.requests
         .where((r) => r.uri.path == '/db/v3/last-values')
         .toList();
-    expect(lastValues, hasLength(1));
-    expect(jsonDecode(lastValues.single.data as String), [
-      {'deviceId': 'lamp', 'serviceId': 'svc-get', 'columnName': 'on'}
-    ]);
+    expect(lastValues, hasLength(1), reason: 'value and time in one request');
+    expect(jsonDecode(lastValues.single.data as String), unorderedEquals([
+      {'deviceId': 'fan', 'serviceId': 'svc-get', 'columnName': 'on'},
+      {'deviceId': 'lamp', 'serviceId': 'svc-get', 'columnName': 'on'},
+    ]));
 
     // A fresh page at a large text scale: the caption must not overflow.
     final errors = <FlutterErrorDetails>[];

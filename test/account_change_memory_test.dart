@@ -868,7 +868,7 @@ void main() {
     test("on another platform a message is compared by the account key its "
         "sub has there", () async {
       await Settings.setLoginPlatform(PlatformConfig.smartador);
-      await Settings.setAccount(Settings.accountKeyOf("a"));
+      await Settings.setAccount(PlatformConfig.smartador.accountKey("a"));
       await NotificationMixin.queueRemoteMessage(_update("n-a", "a"));
       await NotificationMixin.queueRemoteMessage(_update("n-b", "b"));
       await NotificationMixin.queueRemoteMessage(_update("n-key", "smartador:a"));
@@ -876,6 +876,51 @@ void main() {
       await AppState().handleQueuedMessages();
 
       expect(AppState().notifications.map((n) => n.id), ["n-a"]);
+    });
+
+    test("a message is compared by the platform of the account in use, not "
+        "of the login choice", () async {
+      // As after adding a smartador account and switching back.
+      await Settings.setAccount("a");
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      await NotificationMixin.queueRemoteMessage(_update("n-a", "a"));
+
+      await AppState().handleQueuedMessages();
+
+      expect(AppState().notifications.map((n) => n.id), ["n-a"]);
+    });
+
+    test("a deletion is not sent once the account changed while it waited "
+        "for the headers", () async {
+      const path = "/notifications-v2/notifications";
+      backend.serveJson("DELETE", path, 200, null);
+      final headers = Completer<void>();
+      Auth.headersOverride = () async {
+        await headers.future;
+        return {"authorization": "Bearer t"};
+      };
+
+      final deletion = AppState().deleteNotifications(["n-a"]);
+      AccountEpoch.advance();
+      headers.complete();
+      await deletion;
+      expect(requestsTo("DELETE", path), 0);
+
+      await AppState().deleteNotifications(["n-a"]);
+      expect(requestsTo("DELETE", path), 1, reason: "under its own account");
+    });
+
+    test("a deletion chosen before an account change is not sent after it",
+        () async {
+      const path = "/notifications-v2/notifications";
+      backend.serveJson("DELETE", path, 200, null);
+      Auth.headersOverride = () async => {"authorization": "Bearer t"};
+
+      final chosenUnder = AccountEpoch.current;
+      AccountEpoch.advance();
+      await AppState().deleteNotifications(["n-a"], epoch: chosenUnder);
+
+      expect(requestsTo("DELETE", path), 0);
     });
 
     test("messages queued until the deletion ended are dropped with it",
