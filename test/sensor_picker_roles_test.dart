@@ -25,6 +25,8 @@ import 'package:mobile_app/models/content_variable.dart';
 import 'package:mobile_app/models/device_group.dart';
 import 'package:mobile_app/models/device_type.dart';
 import 'package:mobile_app/models/service.dart';
+import 'package:mobile_app/services/account_permissions.dart';
+import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/widgets/tabs/sensors/sensor_picker.dart';
 
 import 'fake_backend.dart';
@@ -45,6 +47,7 @@ void main() {
   tearDown(() {
     resetAppStateForGolden();
     resetGoldenBackend();
+    AccountPermissions.instance.resetForTest();
   });
 
   Future<void> pump(WidgetTester tester, [int times = 5]) async {
@@ -144,6 +147,26 @@ void main() {
       ('External temperature input', 'Feeds a measured value to the device'),
     ]);
 
+    await pump(tester, 10);
+  });
+
+  testWidgets('an open picker drops the controls once commands are refused', (tester) async {
+    AccountPermissions.instance.resetForTest();
+    await openPicker(tester, _devices);
+    AppState().deviceGroups.add(DeviceGroup('trvs', 'Radiators', trvzbGroupCriteria(), '', [], null));
+    await tester.tap(find.text('Groups'));
+    await pump(tester);
+    await tester.tap(find.text('Radiators'));
+    await pump(tester);
+    expect(find.text('External temperature input'), findsOneWidget);
+
+    AccountPermissions.instance.noteRefused(GatedAction.deviceCommand, AccountEpoch.current);
+    await pump(tester);
+
+    expect(rows(tester), [
+      ('Target Temperature', null),
+      ('Temperature', null),
+    ]);
     await pump(tester, 10);
   });
 }

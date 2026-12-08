@@ -232,6 +232,16 @@ class SecureStore extends MapBase<String, String> {
     return json == null ? null : oauth2.Credentials.fromJson(json);
   }
 
+  /// The credentials stored for the account slot [slot].
+  oauth2.Credentials? storedIn(String slot) {
+    final json = data[Auth.credentialsKeyOf(slot)];
+    return json == null ? null : oauth2.Credentials.fromJson(json);
+  }
+
+  /// Stores [c] for the account slot [slot], as a login there does.
+  void putIn(String slot, oauth2.Credentials c) =>
+      data[Auth.credentialsKeyOf(slot)] = c.toJson();
+
   @override
   String? operator [](Object? key) {
     // As the Keychain answers before the first unlock.

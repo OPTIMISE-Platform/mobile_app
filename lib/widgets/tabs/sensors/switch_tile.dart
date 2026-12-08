@@ -21,6 +21,7 @@ import 'package:mobile_app/config/functions/get_on_off_state.dart';
 import 'package:mobile_app/models/device_state.dart';
 import 'package:mobile_app/theme.dart';
 import 'package:mobile_app/widgets/shared/delay_circular_progress_indicator.dart';
+import 'package:mobile_app/widgets/shared/no_permission.dart';
 import 'package:mobile_app/shared/unavailability.dart';
 
 /// What the tile of an on/off reading shows.
@@ -87,10 +88,12 @@ const double switchTileTintAlpha = 0.14;
 ///
 /// [onToggle] null disables the switch. [unavailable] replaces the state with
 /// the device list's unavailability hint; [busy] puts a spinner on the switch.
+/// [refused] says that the platform refused to read the state.
 class SwitchTileFooter extends StatelessWidget {
   final OnOffReading reading;
   final Unavailability? unavailable;
   final bool busy;
+  final bool refused;
   final VoidCallback? onToggle;
 
   const SwitchTileFooter({
@@ -98,6 +101,7 @@ class SwitchTileFooter extends StatelessWidget {
     required this.busy,
     required this.onToggle,
     this.unavailable,
+    this.refused = false,
     super.key,
   });
 
@@ -105,7 +109,7 @@ class SwitchTileFooter extends StatelessWidget {
     return switch (unavailable) {
       Unavailability.offline => 'Offline',
       Unavailability.notLocal => 'Not local',
-      null => _readingLabel,
+      null => refused ? noPermissionText : _readingLabel,
     };
   }
 

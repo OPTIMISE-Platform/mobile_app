@@ -17,6 +17,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:logger/logger.dart';
+import 'package:mobile_app/exceptions/account_changed_exception.dart';
 import 'package:mobile_app/models/exception_log_element.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/automation_suggestions.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/bar_chart_estimate.dart';
@@ -109,6 +110,11 @@ abstract class SmartServiceModuleWidget {
     try {
       await _refreshing.protect(refreshInternal);
     } catch (e) {
+      // A switch cancelled the request, or its token may not go to that host.
+      if (AccountChangedException.isIn(e)) {
+        _logger.d("Widget data not loaded: $e");
+        return;
+      }
       ExceptionLogElement.Log(e.toString());
       Toast.showToastNoContext("Could not load widget data");
     }

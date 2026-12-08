@@ -18,6 +18,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:isar_community/isar.dart';
 import 'package:logger/logger.dart';
 import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/models/cached_metadata.dart';
@@ -89,13 +90,13 @@ class MetadataCache {
     return age > maxAge || age.isNegative;
   }
 
-  /// Drops every cached entry so the next [read] misses and the caller
-  /// fetches fresh from the backend.
-  static Future<void> clear() async {
-    final db = isar;
-    if (db == null) return;
+  /// Drops every cached entry of [db], by default the database in use, so the
+  /// next [read] misses and the caller fetches fresh from the backend.
+  static Future<void> clear([Isar? db]) async {
+    final target = db ?? isar;
+    if (target == null) return;
     try {
-      await db.writeTxn(() => db.cachedMetadatas.clear());
+      await AccountDb.writeTo(target, () => target.cachedMetadatas.clear());
     } catch (_) {
       // best-effort cache; ignore clear failures
     }
@@ -105,7 +106,7 @@ class MetadataCache {
     final db = isar;
     if (db == null) return;
     try {
-      await db.writeTxn(() => db.cachedMetadatas.deleteByKey(key));
+      await AccountDb.writeTo(db, () => db.cachedMetadatas.deleteByKey(key));
     } catch (_) {
       // best-effort cache; ignore delete failures
     }
@@ -118,8 +119,6 @@ class MetadataCache {
   /// dropped, since it no longer belongs to the new bytes.
   static Future<void> write(String key, List<int> bytes, int epoch,
       {DateTime? storedAt, MetadataValidator? validator}) async {
-    final db = isar;
-    if (db == null) return;
     try {
       final entry = CachedMetadata()
         ..key = key
@@ -127,11 +126,8 @@ class MetadataCache {
         ..updatedAt = storedAt ?? DateTime.now()
         ..etag = validator?.etag
         ..etagUri = validator?.uri;
-      await db.writeTxn(() async {
-        if (epoch == AccountEpoch.current) {
-          await db.cachedMetadatas.putByKey(entry);
-        }
-      });
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.cachedMetadatas.putByKey(entry));
     } catch (_) {
       // best-effort cache; ignore write failures
     }
@@ -141,11 +137,8 @@ class MetadataCache {
   /// stored copy with `304`; bytes and validator stay. Skipped, like [write],
   /// when the account changed since [epoch], checked inside the transaction.
   static Future<void> touch(String key, int epoch) async {
-    final db = isar;
-    if (db == null) return;
     try {
-      await db.writeTxn(() async {
-        if (epoch != AccountEpoch.current) return;
+      await AccountDb.writeIfCurrent(epoch, (db) async {
         final entry = await db.cachedMetadatas.getByKey(key);
         if (entry == null) return;
         entry.updatedAt = DateTime.now();

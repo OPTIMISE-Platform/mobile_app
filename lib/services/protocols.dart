@@ -22,7 +22,7 @@ import 'package:mobile_app/shared/dio_factory.dart';
 import 'package:mobile_app/shared/dio_status.dart';
 
 class ProtocolsService {
-  static String uri = '${Settings.getApiUrl() ?? 'localhost'}/device-repository/protocols';
+  static String get uri => '${Settings.getApiUrl() ?? 'localhost'}/device-repository/protocols';
 
   /// Cached like [DeviceTypesService.getDeviceType]: the Hive HTTP cache, a
   /// protocol definition changes rarely and the body is small.

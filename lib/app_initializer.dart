@@ -22,7 +22,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:intl/intl.dart';
-import 'package:isar_community/isar.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/cache_helper.dart';
@@ -79,14 +78,13 @@ class AppInitializer {
     unawaited(_initCache());
   }
 
-  /// Opens Isar ([open] stands in for it in tests), then retries a pending
-  /// account wipe before the tabs can mount on a stored identity: a switch
-  /// that did not complete left the previous account's rows behind.
+  /// Opens the database of the account in use ([open] stands in for it in
+  /// tests), then retries a pending account wipe before the tabs can mount on
+  /// a stored identity: a switch that did not complete left the previous
+  /// account's rows behind.
   @visibleForTesting
-  static Future<void> openCache([Future<Isar?> Function()? open]) async {
-    await _timed('Isar', () async {
-      isar = await (open ?? () => IsarService().db)();
-    });
+  static Future<void> openCache([Future<void> Function()? open]) async {
+    await _timed('Isar', open ?? AccountDb.openActive);
     await CacheHelper.retryPendingAccountWipe();
   }
 
@@ -276,9 +274,9 @@ class AppInitializer {
       SecureStorageHealth.unreadable = false;
       await Settings.setSecureStorageCheckFailures(0);
       await Settings.setSecureStorageCheckStored(false);
-      // The credentials are gone; the mark would have Auth read the empty
-      // store as one that failed.
-      await Settings.setCredentialsStored(false);
+      // The credentials of every account are gone; a mark would have Auth
+      // read the empty store as one that failed.
+      await Settings.clearCredentialsStored();
     } catch (e) {
       debugPrint('SecureStorage reset failed: $e');
     }
@@ -292,7 +290,7 @@ class AppInitializer {
       if (await f.exists()) await f.delete();
     }
     await Settings.setSecureStorageCheckStored(false);
-    await Settings.setCredentialsStored(false);
+    await Settings.clearCredentialsStored();
   }
 }
 

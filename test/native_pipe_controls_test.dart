@@ -41,6 +41,7 @@ import "package:mobile_app/models/mgw.dart";
 import "package:mobile_app/models/network.dart";
 import "package:mobile_app/models/service.dart";
 import "package:mobile_app/native_pipe.dart";
+import "package:mobile_app/services/account_permissions.dart";
 
 import "fake_backend.dart";
 import "golden_helper.dart";
@@ -176,6 +177,17 @@ void main() {
     expect(groupToggle["groupId"], "group-1");
     expect(groupToggle["deviceId"], isNull);
     expect(byKind(entries, group: true, kind: "range")["functionId"], _tempGet);
+  });
+
+  test("the list is answered from what is known while the permission check hangs", () async {
+    // As without the internet: the gateway controls must not wait for the platform.
+    AccountPermissions.instance.resetForTest();
+    addTearDown(AccountPermissions.instance.resetForTest);
+    AccountPermissions.ask = (_) => Completer<List<bool>>().future;
+
+    final entries = await listed().timeout(const Duration(seconds: 5));
+
+    expect(entries, hasLength(4));
   });
 
   test("a changed reading reaches the platform side only once it asked for that reading", () async {

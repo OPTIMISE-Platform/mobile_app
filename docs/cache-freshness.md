@@ -10,9 +10,10 @@ loaders in `lib/mixins/data_mixin.dart` and `lib/mixins/device_mixin.dart`,
 `AppState.init` and its resume handler (`lib/app_state.dart`), the entity
 refresh in `lib/services/cache_helper.dart`, and how device classes, the
 device index and the class filter (`lib/models/device_search_filter.dart`)
-depend on them. Not about the Hive HTTP cache behind
-`DioConfig.cached*`, which dio manages on its own, and not about the per-widget
-reload on resume (`lib/mixins/resume_refresh_mixin.dart`).
+depend on them, and what each account keeps of it and loses at a logout. Not
+about the Hive HTTP cache behind `DioConfig.cached*`, which dio manages on its
+own apart from the slot it lives in, and not about the per-widget reload on
+resume (`lib/mixins/resume_refresh_mixin.dart`).
 
 ## The rule
 
@@ -31,6 +32,32 @@ The explicit refreshes (login, Settings) still report their failures.
 |---|---|---|
 | Device types, device classes, functions, aspects, concepts, characteristics | `metadataMaxAge`, 7 days, revalidated with `ETag` where the backend sends one, see "Revalidation" | Isar `CachedMetadata` |
 | Devices, device groups, networks, locations | `CacheHelper.entityMaxAge`, 1 day | Isar entity collections, refresh time in Settings (`cacheUpdated_*`) |
+
+## Per account
+
+Every account has its own cache: an Isar database (metadata copies, entity
+rows, notifications) and an HTTP cache (the Hive store behind
+`DioConfig.cached7` and `cached365`), plus its own `cacheUpdated_*` times, all
+named by the account's slot (`docs/favorites-and-account-switch.md`).
+`DioFactory.create` memoizes the cached Dio instances per slot, by default the
+slot in use at the call; without a slot in use they cache nothing. A switch swaps the
+database and the instances and wipes nothing, so a switch back finds the cache
+as it was and its freshness times are those of that account.
+
+A request never reads or writes the cache of another slot than its token's
+(`TokenGuard`, `docs/accounts-and-platforms.md`). A write to a database goes
+through `AccountDb.writeIfCurrent` or `AccountDb.writeTo`, so it lands in the
+database of the account it started for or not at all, and a database is closed
+only after the writes running on it have ended.
+
+A logout deletes the account's slot: `Auth._deleteSlot` removes the HTTP cache
+(`CacheHelper.httpCacheStore(slot).clean()`) and the Isar database
+(`AccountDb.delete`), then the settings keys of the slot, among them
+`cacheUpdated_*`. It does not delete a slot in use or still signalled to the
+device controls, and runs again at the next start while the deletion is
+recorded. A refused renewal keeps the slot, with its entity rows, and clears
+the HTTP and metadata cache only, so the account can sign in again with its
+offline lists.
 
 Device classes (`/device-repository/v2/device-classes`, key `device-classes`)
 are every class of the platform. Which of them the user has devices of follows
@@ -139,33 +166,37 @@ resume or `refreshPressed`, so one resume retries a failing set once.
   Each chunk takes its favourite flags inside its own write
   (`DevicesService.applyFavoriteMirror`), so a star tapped during the refresh
   is kept.
-- `AccountEpoch` (`lib/shared/account_epoch.dart`) advances on logout and on an
-  account change, before the wipe. Stored copies (`MetadataCache.write`) and
-  entity rows (the refreshes and the list fetches of the entity services) are
-  dropped for a gone account; that includes the row a save or create stores
-  after its request and the persisted notifications, all through
-  `AccountEpoch.writeIfCurrent`. An account change (`CacheHelper.switchAccount`)
-  persists `account_wipe_pending` and `fcm_token_deletion_pending`, advances
-  the epoch, writes the new account key, resets the state in memory as a
-  logout does (`AppState.onLogout`, which every logout runs through `Auth._cleanup`:
-  lists, metadata maps, device index, paging and `initialized`, so the next
-  account's `init` runs and loads its own) and then wipes the cache in parts
-  that each run on their own: the metadata and HTTP cache, the entity rows
-  including the persisted notifications the list falls back to offline, and
-  last the refresh times. A failed step is logged and the next one runs; the
-  flag is cleared only when every part succeeded. While it is set, every
-  sign-in and the app start retry the wipe, and only the wipe: the epoch, the
-  session and the token stay. A refresh running across the wipe sees a
+- `AccountEpoch` (`lib/shared/account_epoch.dart`) advances on a switch, a
+  logout and a slot changing hands, at the point the account in use changes.
+  Stored copies (`MetadataCache.write`) and entity rows (the refreshes and the
+  list fetches of the entity services) are dropped for a gone account; that
+  includes the row a save or create stores after its request and the persisted
+  notifications, all through `AccountDb.writeIfCurrent`, which also refuses a
+  write when the database in use is not the one of the account in use. A
+  switch resets the state in memory as a logout does (`AppState.onLogout`,
+  which every logout runs through `Auth._cleanup`: lists, metadata maps, device
+  index, paging and `initialized`, so the next account's `init` runs and loads
+  its own) and wipes no rows (`docs/favorites-and-account-switch.md`).
+  The wipe (`CacheHelper._wipeAccountData`) remains for a slot that changes
+  hands. It persists `account_wipe_pending` of the slot and
+  `fcm_token_deletion_pending`, and wipes in parts that each run on their own:
+  the metadata and HTTP cache, the entity rows including the persisted
+  notifications the list falls back to offline, and last the refresh times. A
+  failed step is logged and the next one runs; the flag is cleared only when
+  every part succeeded. While it is set, every sign-in and the app start retry
+  the wipe, and only the wipe. A refresh running across the wipe sees a
   counter the wipe's transaction bumps, writes nothing more and does not mark
   its collection refreshed; together with the refresh times cleared after the
   rows, what the wipe drops of the signed-in account stays due and the next
-  refresh refills it. One switch runs at a time, so a login and a refresh that ends
-  meanwhile switch once. The epoch does not know the account, so a save that
-  returns after a logout and a new sign-in of the same account is dropped too;
-  that row is missing from Isar until the next refresh or list fetch writes it.
-  Accepted: the window is one request long, and the login refresh refills it.
-- The reset deletes the FCM token, which may still be registered to the
-  previous account, without waiting for it. `fcm_token_deletion_pending` is
+  refresh refills it. One switch runs at a time, so a login and a refresh that
+  ends meanwhile switch once. The epoch does not know the account, so a save
+  that returns after a logout and a new sign-in of the same account is dropped
+  too; that row is missing from Isar until the next refresh or list fetch
+  writes it. Accepted: the window is one request long, and the login refresh
+  refills it.
+- The reset queues the deletion of the local FCM token without waiting for it;
+  the account left is deregistered at its platform by `Auth`
+  (`docs/accounts-and-platforms.md`). `fcm_token_deletion_pending` is
   persisted when a deletion is queued and cleared by the success of the last
   one queued. Deletions run one after the other; the next `initMessaging`
   waits for them, at most `fcmTokenDeletionTimeout` (10 s), and once a late
@@ -174,8 +205,8 @@ resume or `refreshPressed`, so one resume retries a failing set once.
   before the next token request. A token is registered again even when it is
   the old one. The queued background messages are cleared when a deletion
   ends; a failed clear is logged and does not stop the switch. A message whose
-  `userId` is not the account key, the signed-in `sub` from the moment of the
-  switch on, is dropped.
+  `userId` does not make the key of the account in use on its platform is
+  dropped.
 - A load that outlives the change leaves the maps and lists in memory alone
   and logs its failure instead of reporting it; a loader that reports success
   returns `false`. It does not notify, except a network load dropped after its
@@ -197,10 +228,11 @@ resume or `refreshPressed`, so one resume retries a failing set once.
 The Settings refresh (`RefreshCacheTile`) clears the Hive HTTP cache but keeps
 the metadata byte cache, and `AppState.reloadMetadata` fetches every set with
 `Duration.zero`, so a failure still fails the refresh. A failed fetch leaves the
-stored copy for the next start. Logout and the account switch still clear the
-metadata cache (`CacheHelper.clearCache`).
+stored copy for the next start. A logout and a refused renewal clear the
+metadata cache of the account's slot (`CacheHelper.clearCache` with that slot
+and database), a switch between accounts does not.
 
-The login path (`lib/home.dart`) calls `CacheHelper.refreshCache` in the
+The login path (`LoginForm`, `lib/widgets/login/login_form.dart`) calls `CacheHelper.refreshCache` in the
 background as before.
 
 Pulling the Classes list (`AppState.reloadDeviceClasses`) fetches the device
@@ -267,7 +299,7 @@ own, so the pull always fetches fresh and reports a failure.
 | `Auth.cleanupForTest()` | Runs the logout cleanup (`_cleanup`) without a signed-in client |
 | `Auth.serverAvailableOverride` | Replaces the server check of the refresh |
 | `Auth.onLogoutForTest()` | Runs the logout without the revocation, as offline (`_cleanup`) |
-| `Auth.rememberAccountForTest(sub)` | Records a sign-in of `sub`, switching the account when it differs from the stored one (`_rememberAccount`) |
+| `Auth.rememberAccountForTest(sub)` | Records a sign-in of `sub`, giving the slot to that account and wiping it when the credentials name another account than its entry (`_rememberAccount`) |
 | `CacheHelper.beforeAccountWipeForTest` | Called before the cache clear of an account wipe; throwing from it fails that part |
 | `CacheHelper.afterAccountKeyForTest` | Called right after a switch wrote the new account key |
 | `AppInitializer.openCache(open)` | Opens Isar through `open` and retries a pending account wipe, as the start does |

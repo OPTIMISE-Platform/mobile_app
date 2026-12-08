@@ -28,6 +28,20 @@ import 'package:mobile_app/widgets/shared/toast.dart';
 
 final _logger = Logger(printer: SimplePrinter());
 
+/// Whether [control] takes an input, which [performDeviceStateAction] asks
+/// for in its dialog. False when its concept or base characteristic is not
+/// loaded.
+bool controlTakesInput(DeviceState control) {
+  final conceptId = AppState().platformFunctions[control.functionId]?.concept_id;
+  final concept = AppState().concepts[conceptId];
+  if (concept == null) return false;
+  try {
+    return concept.getBaseCharacteristic().hasInput();
+  } on StateError {
+    return false;
+  }
+}
+
 /// Runs the action behind a device state — toggling a switch, setting a value,
 /// and so on — then refreshes the measurements it affects.
 ///
@@ -154,9 +168,8 @@ Future<void> performDeviceStateAction({
       states[i].transitioning = false;
     }
     notifyEntity();
-    const err = "Error running command";
-    Toast.showToastNoContext(err);
-    _logger.e("$err: ${responses[0].message}");
+    Toast.showToastNoContext(responses[0].status_code == 403 ? notPermittedToast : "Error running command");
+    _logger.e("Error running command: ${responses[0].message}");
     return;
   }
   element.transitioning = false;
@@ -370,9 +383,7 @@ Future<bool> toggleThroughControl({
     }
     assert(responses.length == 1);
     if (responses[0].status_code != 200) {
-      final err = "Error running command: ${responses[0].message}";
-      Toast.showToastNoContext(err);
-      _logger.e(err);
+      _toastFailure(responses[0]);
       return false;
     }
     responses.clear();
@@ -381,9 +392,7 @@ Future<bool> toggleThroughControl({
     }
     assert(responses.length == 1);
     if (responses[0].status_code != 200) {
-      final err = "Error running command: ${responses[0].message}";
-      Toast.showToastNoContext(err);
-      _logger.e(err);
+      _toastFailure(responses[0]);
       return false;
     }
     final message = responses[0].message;
@@ -393,4 +402,15 @@ Future<bool> toggleThroughControl({
     measurement.transitioning = false;
     notifyEntity();
   }
+}
+
+/// The toast of a command the platform refused (403).
+const notPermittedToast = "This account may not control this device";
+
+/// Toasts a command answered with anything but 200: a refusal as such, any
+/// other failure with the backend's message.
+void _toastFailure(DeviceCommandResponse response) {
+  final err = "Error running command: ${response.message}";
+  _logger.e(err);
+  Toast.showToastNoContext(response.status_code == 403 ? notPermittedToast : err);
 }

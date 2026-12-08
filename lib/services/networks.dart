@@ -31,7 +31,7 @@ class NetworksService {
     printer: SimplePrinter(),
   );
 
-  static     String uri = '${Settings.getApiUrl() ?? 'localhost'}/device-repository/extended-hubs';
+  static String get uri => '${Settings.getApiUrl() ?? 'localhost'}/device-repository/extended-hubs';
 
   static Future<List<Network>> getNetworks([List<String>? ids, bool forceBackend = false]) async {
     final epoch = AccountEpoch.current;
@@ -74,8 +74,8 @@ class NetworksService {
       cont = add.length == 9999;
     }
     if (isar != null) {
-      await AccountEpoch.writeIfCurrent(
-          isar!, epoch, () => isar!.networks.putAll(networks));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.networks.putAll(networks));
     }
     return networks;
   }

@@ -112,15 +112,17 @@ class DeviceInstance {
       }
       states[i].transitioning = true;
       states[i].lastMessageTime = null;
-      result.add(CommandCallback(states[i].toCommand(), (value) {
-        if (value is List && value.length == 1) {
-          states[i].value = value[0];
-        } else {
-          states[i].value = value;
-        }
+      void fill(dynamic value) {
+        states[i].value = value;
         states[i].transitioning = false;
         NativePipe.handleDeviceStateUpdate(states[i]);
-      }, onTime: (time) => states[i].lastMessageTime = time));
+      }
+      result.add(CommandCallback(
+          states[i].toCommand(),
+          (value) => fill(value is List && value.length == 1 ? value[0] : value),
+          onTime: (time) => states[i].lastMessageTime = time,
+          state: states[i],
+          storedCallback: fill));
     }
     return result;
   }
@@ -168,5 +170,13 @@ class CommandCallback {
   /// came from, null when it carries none.
   void Function(DateTime? time)? onTime;
 
-  CommandCallback(this.command, this.callback, {this.onTime});
+  /// The reading [callback] fills, if any.
+  DeviceState? state;
+
+  /// Takes a value read from the stored last values in place of [callback].
+  /// It keeps a list of one a list, where [callback] unwraps a device-command
+  /// answer.
+  Function(dynamic value)? storedCallback;
+
+  CommandCallback(this.command, this.callback, {this.onTime, this.state, this.storedCallback});
 }

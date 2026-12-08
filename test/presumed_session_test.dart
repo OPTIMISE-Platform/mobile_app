@@ -26,6 +26,7 @@ import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/settings.dart';
 
 import 'fake_auth_server.dart';
+import 'golden_helper.dart' show pinTestServers;
 import 'test_helper.dart';
 
 const _channel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
@@ -96,6 +97,9 @@ void main() {
 
   setUp(() async {
     await Settings.clear();
+    // Where the fake auth server answers: a refresh goes only to the auth
+    // server of the session's platform.
+    await pinTestServers();
     // An established login, as the marks record it.
     await Settings.setAccount('test-account');
     await Settings.setCredentialsStored(true);

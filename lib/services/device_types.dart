@@ -40,7 +40,13 @@ class DeviceTypesService {
     printer: SimplePrinter(),
   );
 
-  static String uri = '${Settings.getApiUrl() ?? 'localhost'}/device-repository/device-types';
+  static String get uri => _uri ?? '${Settings.getApiUrl() ?? 'localhost'}/device-repository/device-types';
+
+  static String? _uri;
+
+  /// Replaces [uri] until reset with null.
+  @visibleForTesting
+  static set uri(String? value) => _uri = value;
 
   static Future<DeviceType?> getDeviceType(String id) async {
     String url = '$uri/$id';
@@ -67,7 +73,13 @@ class DeviceTypesService {
   }
 
 
-  static String userUri = '${Settings.getApiUrl() ?? 'localhost'}/device-repository/user-device-types';
+  static String get userUri => _userUri ?? '${Settings.getApiUrl() ?? 'localhost'}/device-repository/user-device-types';
+
+  static String? _userUri;
+
+  /// Replaces [userUri] until reset with null.
+  @visibleForTesting
+  static set userUri(String? value) => _userUri = value;
 
   static bool _legacyCacheDropped = false;
 

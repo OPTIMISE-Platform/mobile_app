@@ -17,7 +17,6 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
-import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/shared/dio_status.dart';
 import 'package:logger/logger.dart';
 import 'package:mobile_app/models/notification.dart' as app;
@@ -29,13 +28,15 @@ import 'package:mobile_app/exceptions/unexpected_status_code_exception.dart';
 import 'package:mobile_app/shared/dio_factory.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
+import 'package:mobile_app/exceptions/account_changed_exception.dart';
+import 'package:mobile_app/shared/account_epoch.dart';
 
 class NotificationsService {
   static final _logger = Logger(
     printer: SimplePrinter(),
   );
 
-  static final baseUrl =
+  static String get baseUrl =>
       '${Settings.getApiUrl() ?? 'localhost'}/notifications-v2/notifications';
 
   static Future<app.NotificationResponse?> getNotifications(
@@ -89,14 +90,21 @@ class NotificationsService {
     }
   }
 
-  static Future deleteNotifications(List<String> ids) async {
+  /// Deletes [ids] on the backend. With [epoch], throws an
+  /// [AccountChangedException] instead of sending once the account changed
+  /// since: the headers would be the next account's.
+  static Future deleteNotifications(List<String> ids, {int? epoch}) async {
+    final url = baseUrl;
     final headers = await Auth().getHeaders();
     final dio = await DioFactory.create(DioConfig.standard);
-    final resp = await dio.delete(baseUrl,
+    if (epoch != null && epoch != AccountEpoch.current) {
+      throw const AccountChangedException();
+    }
+    final resp = await dio.delete(url,
         options: Options(headers: headers), data: json.encode(ids));
 
     if (resp.statusCode == null || resp.statusCode! > 204) {
-      throw UnexpectedStatusCodeException(resp.statusCode, baseUrl);
+      throw UnexpectedStatusCodeException(resp.statusCode, url);
     }
   }
 
@@ -105,10 +113,8 @@ class NotificationsService {
   /// stored — entries deleted on the backend disappear here too.
   static Future<void> persist(
       List<app.Notification> notifications, int epoch) async {
-    final db = isar;
-    if (db == null) return;
     try {
-      await AccountEpoch.writeIfCurrent(db, epoch, () async {
+      await AccountDb.writeIfCurrent(epoch, (db) async {
         await db.notifications.clear();
         await db.notifications.putAll(notifications);
       });
@@ -132,12 +138,11 @@ class NotificationsService {
     }
   }
 
-  /// Drops [ids] from the persisted set after they were deleted on the backend.
-  static Future<void> removePersisted(List<String> ids) async {
-    final db = isar;
-    if (db == null) return;
+  /// Drops [ids] from the persisted set after they were deleted on the
+  /// backend, unless the account changed since [epoch].
+  static Future<void> removePersisted(List<String> ids, int epoch) async {
     try {
-      await db.writeTxn(() =>
+      await AccountDb.writeIfCurrent(epoch, (db) =>
           db.notifications.deleteAll(ids.map(fastHash).toList(growable: false)));
     } catch (e) {
       _logger.w("Could not remove persisted notifications: $e");

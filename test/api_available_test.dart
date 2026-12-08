@@ -14,6 +14,8 @@
  *  limitations under the License.
  */
 
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/models/mgw.dart';
@@ -29,6 +31,87 @@ Network _network(String id, List<String>? gatewayHosts) {
 }
 
 void main() {
+  group("a platform change", () {
+    tearDown(ApiAvailableService.resetForTest);
+
+    test("drops the mark, the rechecks and older observations, and tells the "
+        "listeners of the mark but not those of a found platform", () async {
+      ApiAvailableService().markPlatformUnreachable();
+      expect(ApiAvailableService.rechecking, isTrue);
+      final before = ApiAvailableService.reachabilityEpoch;
+      var told = 0;
+      void count() => told++;
+      ApiAvailableService.platformUnreachable.addListener(count);
+      addTearDown(
+          () => ApiAvailableService.platformUnreachable.removeListener(count));
+      var found = 0;
+      final sub = ApiAvailableService.platformFound.listen((_) => found++);
+      addTearDown(sub.cancel);
+
+      ApiAvailableService().platformChanged();
+      await pumpEventQueue();
+
+      expect(ApiAvailableService.isPlatformUnreachable, isFalse);
+      expect(ApiAvailableService.rechecking, isFalse);
+      expect(told, 1);
+      expect(found, 0);
+      expect(ApiAvailableService.reachabilityEpoch, isNot(before));
+      ApiAvailableService().markPlatformUnreachable(observedAt: before);
+      expect(ApiAvailableService.isPlatformUnreachable, isFalse,
+          reason: "observed on the previous platform");
+    });
+
+    test("a probe from before that answers after does not clear the mark of "
+        "the platform now in use", () async {
+      final answer = Completer<bool>();
+      ApiAvailableService.probeOverride = () => answer.future;
+      ApiAvailableService().markPlatformUnreachable();
+      final recheck = ApiAvailableService().recheckPlatform();
+
+      ApiAvailableService().platformChanged();
+      ApiAvailableService().markPlatformUnreachable();
+      answer.complete(true);
+      await recheck;
+
+      expect(ApiAvailableService.isPlatformUnreachable, isTrue);
+    });
+
+    test("a confirmation from before whose probe fails after marks nothing",
+        () async {
+      final answer = Completer<bool>();
+      ApiAvailableService.probeOverride = () => answer.future;
+      final confirm = ApiAvailableService().confirmUnreachable();
+
+      ApiAvailableService().platformChanged();
+      answer.complete(false);
+      await confirm;
+
+      expect(ApiAvailableService.isPlatformUnreachable, isFalse);
+    });
+
+    test("a probe after it is a new one, which the end of the old one does "
+        "not cut short", () async {
+      final answers = <Completer<bool>>[];
+      ApiAvailableService.probeOverride = () {
+        answers.add(Completer<bool>());
+        return answers.last.future;
+      };
+      final old = ApiAvailableService().confirmUnreachable();
+      ApiAvailableService().platformChanged();
+
+      final first = ApiAvailableService().confirmUnreachable();
+      expect(answers, hasLength(2), reason: "not joined to the old probe");
+      answers[0].complete(true);
+      await old;
+      final second = ApiAvailableService().confirmUnreachable();
+      expect(answers, hasLength(2), reason: "joined to the running probe");
+
+      answers[1].complete(false);
+      await Future.wait([first, second]);
+      expect(ApiAvailableService.isPlatformUnreachable, isTrue);
+    });
+  });
+
   group("servedLocally", () {
     test("matches a gateway host", () {
       final networks = [_network("n1", ["192.168.1.5"])];

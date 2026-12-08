@@ -40,8 +40,14 @@ class DeviceState {
   set value(dynamic value) {
     _value = value;
     lastMessageTime = null;
+    readRefused = false;
     _valueWrites++;
   }
+
+  /// Set when the platform refused to read this value (403). Any value
+  /// written later clears it.
+  @JsonKey(includeFromJson: false, includeToJson: false)
+  bool readRefused = false;
 
   int _valueWrites = 0;
 

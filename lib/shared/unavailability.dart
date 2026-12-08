@@ -16,6 +16,7 @@
 
 import 'package:mobile_app/models/device_group.dart';
 import 'package:mobile_app/models/device_instance.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/services/settings.dart';
 
 /// Why a device cannot be switched right now, the two cases the device list
@@ -42,3 +43,15 @@ Unavailability? groupUnavailability(DeviceGroup group) =>
     Settings.getLocalMode() && group.network?.localGateways?.isNotEmpty != true
         ? Unavailability.notLocal
         : null;
+
+/// Whether the account may control [device]: a local gateway takes commands
+/// for the devices it serves, any other device needs the platform's
+/// device-command, which an account without the role is refused.
+bool mayControlDevice(DeviceInstance device) =>
+    device.network?.localGateways?.isNotEmpty == true ||
+    AccountPermissions.instance.mayCommand;
+
+/// [mayControlDevice] for a group, by its network.
+bool mayControlGroup(DeviceGroup group) =>
+    group.network?.localGateways?.isNotEmpty == true ||
+    AccountPermissions.instance.mayCommand;

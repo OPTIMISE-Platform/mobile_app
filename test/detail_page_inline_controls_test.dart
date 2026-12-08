@@ -578,6 +578,45 @@ void main() {
       expect(rowWith('Power'), findsOneWidget);
     });
   });
+
+  group('opening the page', () {
+    testWidgets('a control row with a dialog opens it when the row is tapped, not only its button', (tester) async {
+      registerAll();
+      final d = addDevice();
+      d.states.add(state(d, _setMired, true, 'mired'));
+      await pump(tester, d, answering([1]));
+
+      final row = find.descendant(of: find.byType(GroupedListTile), matching: find.byType(ListTile));
+      expect(row, findsOneWidget);
+      // The left edge of the row, away from the button at its end.
+      await tester.tapAt(tester.getTopLeft(row) + const Offset(24, 24));
+      await tester.pumpAndSettle();
+      expect(find.text('Configure'), findsOneWidget);
+    });
+
+    testWidgets('tapping the row of a control without input sends nothing', (tester) async {
+      registerAll();
+      final d = addDevice();
+      d.states.add(state(d, setOnFunction, true, 'on'));
+      final backend = answering(null);
+      await pump(tester, d, backend);
+
+      final row = find.descendant(of: find.byType(GroupedListTile), matching: find.byType(ListTile));
+      expect(row, findsOneWidget);
+      // Called outside the fake clock, where the request can complete.
+      Future<void> act(VoidCallback? callback) => tester.runAsync(() async {
+            callback?.call();
+            await Future<void>.delayed(const Duration(milliseconds: 300));
+          });
+      await act(tester.widget<ListTile>(row).onTap);
+      await tester.pump();
+      expect(sent(backend), isEmpty, reason: 'only its button acts');
+
+      await act(tester.widget<IconButton>(find.descendant(of: row, matching: find.byType(IconButton))).onPressed);
+      await tester.pump();
+      expect(controlsSent(backend).map((c) => c['function_id']), [setOnFunction]);
+    });
+  });
 }
 
 /// A stand-in for a device list row: it rebuilds whenever the device notifies.

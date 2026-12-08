@@ -66,8 +66,9 @@ void main() {
       final backend = FakeBackend();
       backend.serveJson("GET", "/device-repository/extended-devices", 200,
           [deviceJson("device-1", "Living room lamp", deviceTypeId: "device-type-1")]);
-      backend.serveJson("POST", "/device-command/commands/batch", 200,
-          [{"status_code": 200, "message": 22.5}]);
+      // Without a time, as the golden was drawn from a device-command answer.
+      backend.serveJson("POST", "/db/v3/last-values", 200,
+          [{"value": 22.5, "time": null}]);
       // A fixed "now", so the points sit at the same x on every run.
       sparklineClock = () => _fixedNow;
       // 5m buckets over the 2h window, as the real query returns them.

@@ -15,6 +15,7 @@
  */
 
 import 'package:dio/dio.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/shared/dio_status.dart';
 import 'package:logger/logger.dart';
 import 'package:mobile_app/services/settings.dart';
@@ -22,13 +23,14 @@ import 'package:mobile_app/exceptions/unexpected_status_code_exception.dart';
 import 'package:mobile_app/shared/dio_factory.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 
 class FcmTokenService {
   static final _logger = Logger(
     printer: SimplePrinter(),
   );
 
-  static final baseUrl = '${Settings.getApiUrl() ?? 'localhost'}/notifications-v2/fcm-tokens';
+  static String get baseUrl => '${Settings.getApiUrl() ?? 'localhost'}/notifications-v2/fcm-tokens';
 
   /// Stands in for [url] wherever the address is logged or reported: the real
   /// one carries the token in its path, and the diagnostics dump is shareable.
@@ -61,7 +63,12 @@ class FcmTokenService {
     }
   }
 
+  /// Skipped when the platform is known to refuse it for the account in use.
   static deregisterFcmToken(String token) async {
+    if (!AccountPermissions.instance.allows(GatedAction.fcmDeregistration)) {
+      _logger.d("FCM token not deregistered: not permitted for this account");
+      return;
+    }
     final url = '$baseUrl/$token';
 
     final headers = await Auth().getHeaders();
@@ -72,6 +79,28 @@ class FcmTokenService {
       throw UnexpectedStatusCodeException(resp.statusCode, _loggableUrl);
     }
   }
+
+  /// Deregisters [token] on the API of [platform] with [headers], for a
+  /// session other than the one in use. Unknown there counts as done.
+  static Future<void> deregisterFcmTokenOn(String token,
+      {required PlatformConfig platform,
+      required Map<String, String> headers,
+      CancelToken? cancelToken}) async {
+    final api = Settings.getApiUrl(platform);
+    if (api == null) return;
+    final dio = await DioFactory.create(DioConfig.standard);
+    await dio.delete('$api/notifications-v2/fcm-tokens/$token',
+        options: Options(
+            headers: headers,
+            validateStatus: (status) =>
+                status != null && (status < 300 || status == 404)),
+        cancelToken: cancelToken);
+  }
+
+  /// A failure of these requests, without the address, which holds the token.
+  static String describe(Object e) => e is DioException
+      ? "${e.type.name} ${e.response?.statusCode ?? ''}".trim()
+      : "${e.runtimeType}";
 
   static bool isAvailable() => ApiAvailableService().isAvailable(baseUrl);
 

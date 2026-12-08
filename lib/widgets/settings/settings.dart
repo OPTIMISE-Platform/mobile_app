@@ -16,6 +16,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/widgets/settings/sections/account_section.dart';
 import 'package:mobile_app/widgets/settings/sections/appearance_section.dart';
 import 'package:mobile_app/widgets/settings/sections/behaviour_section.dart';
@@ -30,26 +31,49 @@ import 'package:provider/provider.dart';
 /// method. Each section builds its own rows and wraps them into one grouped
 /// surface; a section with nothing to show (no update check, logged out)
 /// contributes neither a header nor a surface.
-class Settings extends StatelessWidget {
+class Settings extends StatefulWidget {
   const Settings({super.key});
+
+  @override
+  State<Settings> createState() => _SettingsState();
+}
+
+class _SettingsState extends State<Settings> {
+  final _accounts = AccountController();
+
+  @override
+  void dispose() {
+    _accounts.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     const appBar = MyAppBar("Settings");
 
     return Consumer<AppState>(builder: (context, state, _) {
-      final sections = [
-        appearanceSection(context, state),
-        updatesSection(context, state),
-        behaviourSection(context, state),
-        diagnosticsSection(context, state),
-        accountSection(context, state),
-      ];
-      return Scaffold(
-        appBar: appBar.getAppBar(context),
-        body: SectionedListView(
-          sections: [for (final section in sections) section.toListSection()],
-        ),
+      // The account list follows sign-ins, switches and sessions that ended
+      // in the background.
+      context.watch<Auth>();
+      return ListenableBuilder(
+        listenable: _accounts,
+        builder: (context, _) {
+          final sections = [
+            appearanceSection(context, state),
+            updatesSection(context, state),
+            behaviourSection(context, state),
+            diagnosticsSection(context, state),
+            accountSection(context, state, _accounts),
+          ];
+          return Scaffold(
+            appBar: appBar.getAppBar(context),
+            body: SectionedListView(
+              sections: [
+                for (final section in sections) section.toListSection()
+              ],
+            ),
+          );
+        },
       );
     });
   }

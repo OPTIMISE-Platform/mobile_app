@@ -19,20 +19,22 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/exceptions/api_unavailable_exception.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
 import 'package:mobile_app/exceptions/unexpected_status_code_exception.dart';
 import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/models/mgw.dart';
 import 'package:mobile_app/models/network.dart';
+import 'package:mobile_app/services/account_registry.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/shared/dio_factory.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
+import 'package:mobile_app/shared/isar.dart';
 import 'package:mobile_app/widgets/tabs/nav.dart';
 
 import 'fake_auth_server.dart';
@@ -64,7 +66,11 @@ void main() {
   late SecureStore store;
   final monotonicNow = Auth.monotonicNow;
 
-  String? storedToken() => store.stored?.accessToken;
+  // Of the account in use: a login after a logout stores on a new slot.
+  String? storedToken() {
+    final slot = Settings.activeSlot();
+    return slot == null ? null : store.storedIn(slot)?.accessToken;
+  }
 
   /// Signs in on [stored], as the app start does.
   Future<void> start(String stored,
@@ -80,9 +86,16 @@ void main() {
 
   setUpAll(() async {
     await setUpGoldenEnvironment();
+    // A login after a logout switches to a new slot, without Isar here.
+    AccountDb.skipDatabasesForTest = true;
   });
 
-  setUp(() {
+  tearDownAll(() => AccountDb.skipDatabasesForTest = false);
+
+  setUp(() async {
+    // On the slot the stored credentials are put on, also after a logout
+    // that forgot the account.
+    await Settings.setAccount("test-account", slot: AccountSlots.legacy);
     shown = [];
     ErrorReporter.resetForTest();
     ErrorReporter.present = shown.add;
@@ -319,7 +332,7 @@ void main() {
   });
 
   test("the discovery URL follows the settings", () async {
-    addTearDown(() => Settings.setKeycloakUrl(null));
+    addTearDown(pinTestServers);
     await Settings.setKeycloakUrl("https://auth-one.test");
     expect(Auth().discoveryUrl, startsWith("https://auth-one.test/"));
 
@@ -333,6 +346,7 @@ void main() {
     Auth.serverAvailableOverride = () async => false;
 
     await _within(Auth().logout(_Context()));
+    await _within(Auth().deletionsForTest);
 
     expect(Auth().loggedIn, isFalse);
     expect(storedToken(), isNull);
@@ -344,12 +358,13 @@ void main() {
     Auth.serverAvailableOverride = () async => true;
 
     await _within(Auth().logout(_Context()));
+    await _within(Auth().deletionsForTest);
 
     expect(server.revocations, [
       {
         "token": "refresh-valid",
         "token_type_hint": "refresh_token",
-        "client_id": dotenv.env["KEYCLOAK_CLIENTID"],
+        "client_id": PlatformConfig.optimise.clientId,
       }
     ]);
     expect(Auth().loggedIn, isFalse);
@@ -362,6 +377,7 @@ void main() {
     ApiAvailableService.setUnreachableForTest(true);
 
     await _within(Auth().logout(_Context()));
+    await _within(Auth().deletionsForTest);
 
     expect(server.requests, isEmpty);
     expect(Auth().loggedIn, isFalse);
@@ -376,6 +392,7 @@ void main() {
     ApiAvailableService.setUnreachableForTest(true);
 
     await _within(Auth().logout(_Context()));
+    await _within(Auth().deletionsForTest);
 
     expect(Auth().loggedIn, isFalse);
     expect(storedToken(), isNull);
@@ -389,6 +406,7 @@ void main() {
     expect(Auth().loggedIn, isTrue);
 
     await _within(Auth().logout(_Context()));
+    await _within(Auth().deletionsForTest);
 
     expect(Auth().loggedIn, isFalse);
     expect(storedToken(), isNull);
@@ -424,6 +442,7 @@ void main() {
     // A logs out while the platform is down.
     Auth.serverAvailableOverride = () async => false;
     await _within(Auth().logout(_Context()));
+    await _within(Auth().deletionsForTest);
     expect(storedToken(), isNull);
 
     // The platform is back, and B logs in; the discovery holds the login

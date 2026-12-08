@@ -316,12 +316,15 @@ mixin NotificationMixin on ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> deleteNotifications(List<String> ids) async {
+  /// [epoch] is the account epoch the ids were chosen under, by default now.
+  Future<void> deleteNotifications(List<String> ids, {int? epoch}) async {
+    epoch ??= AccountEpoch.current;
     try {
-      await NotificationsService.deleteNotifications(ids);
+      // Not sent once the account changed: the ids are the previous one's.
+      await NotificationsService.deleteNotifications(ids, epoch: epoch);
       // Drop them from the persisted set too, or the offline fallback would
       // bring them back on the next start without a reachable backend.
-      await NotificationsService.removePersisted(ids);
+      await NotificationsService.removePersisted(ids, epoch);
     } catch (e, s) {
       ErrorReporter.report('Could not delete notifications', e, s);
     }
@@ -399,9 +402,12 @@ mixin NotificationMixin on ChangeNotifier {
         app.Notification.fromJson(json.decode(data['payload'] as String));
         if (updated.isRead) Eraser.clearAppNotificationsByTag(updated.id);
         // userId is the sub the token was registered under, and the account
-        // key holds the signed-in sub: the token of an account signed out
-        // offline may still be registered to it.
-        if (updated.userId != Settings.getAccount()) {
+        // key is built from the signed-in sub on the platform of the account
+        // in use, not of the login choice: the token of an account signed out
+        // offline or left by a switch may still be registered to it.
+        final platform = Settings.getPlatform();
+        if (platform == null ||
+            platform.accountKey(updated.userId) != Settings.getAccount()) {
           _logger.d('Dropped a message for another account');
           break;
         }

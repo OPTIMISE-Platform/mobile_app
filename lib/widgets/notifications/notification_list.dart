@@ -18,6 +18,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:mobile_app/services/haptic_feedback_proxy.dart';
 import 'package:mobile_app/services/notifications.dart';
+import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/theme.dart';
 import 'package:mobile_app/widgets/shared/grouped_list_tile.dart';
 import 'package:mobile_app/widgets/shared/sectioned_list_view.dart';
@@ -110,6 +111,11 @@ class _NotificationListState extends State<NotificationList> {
             onPressed: !NotificationsService.isAvailable()
                 ? null
                 : () async {
+                    // Before the dialog: a switch while it is open must not
+                    // send these ids under the next account.
+                    final epoch = AccountEpoch.current;
+                    final ids =
+                        _selected.map((e) => e.id).toList(growable: false);
                     final confirmed = await showAdaptiveDialog(
                       context: context,
                       builder: (_) => AlertDialog.adaptive(
@@ -128,8 +134,7 @@ class _NotificationListState extends State<NotificationList> {
                       ),
                     );
                     if (confirmed is bool && confirmed) {
-                      await state.deleteNotifications(
-                          _selected.map((e) => e.id).toList(growable: false));
+                      await state.deleteNotifications(ids, epoch: epoch);
                       setState(() {
                         _selected.clear();
                         _selectionMode = false;

@@ -30,7 +30,7 @@ import 'package:mobile_app/shared/error_reporter.dart';
 import 'package:mobile_app/shared/metadata_cache.dart';
 
 class DeviceClassesService {
-  static String uri =
+  static String get uri =>
       '${Settings.getApiUrl() ?? 'localhost'}/device-repository/v2/device-classes';
 
   static const _pageSize = 1000;

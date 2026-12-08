@@ -77,9 +77,10 @@ class DevicesService {
     final epoch = AccountEpoch.current;
     await initOptions();
 
+    // After the await, so a swap meanwhile is not read from the closed one.
     final collection = isar?.collection<DeviceInstance>();
 
-    if (!forceBackend && isar != null && collection != null) {
+    if (!forceBackend && collection != null) {
       final cachedCount = await collection.count();
       // An empty cache is never "complete": right after a fresh login both
       // cachedCount and totalDevices are 0, which this shortcut used to read as
@@ -142,10 +143,10 @@ class DevicesService {
     // mirror is set inside the write, so a star tapped meanwhile is kept.
     var mirrored = false;
     if (store) {
-      if (isar != null && collection != null) {
-        mirrored = await AccountEpoch.writeIfCurrent(isar!, epoch, () async {
-          await applyFavoriteMirror(devices);
-          await collection.putAll(devices);
+      if (isar != null) {
+        mirrored = await AccountDb.writeIfCurrent(epoch, (db) async {
+          await applyFavoriteMirror(devices, db: db);
+          await db.deviceInstances.putAll(devices);
         });
       }
       if (epoch == AccountEpoch.current) AppState().noteDevices(devices);
@@ -156,8 +157,11 @@ class DevicesService {
 
   /// Sets the `favorite` mirror of [devices] from the per-account list. The
   /// device refresh calls it inside each chunk's write, so a star tapped since
-  /// the fetch is not overwritten.
-  static Future<void> applyFavoriteMirror(List<DeviceInstance> devices) async {
+  /// the fetch is not overwritten. Reads the rows of [db], by default the
+  /// database in use.
+  static Future<void> applyFavoriteMirror(List<DeviceInstance> devices,
+      {Isar? db}) async {
+    final source = db ?? isar;
     // Favorites live in their own per-account list, not on these rows, so they
     // survive the row being replaced (and the whole cache being dropped).
     final favoriteIds = Settings.getFavoriteDeviceIds();
@@ -166,8 +170,8 @@ class DevicesService {
     // destroy them before the migration ever gets to read them - the refresh
     // that runs right after a login would be enough.
     final Set<String> notYetMoved =
-        isar != null && !Settings.getFavoritesMoved()
-            ? (await isar!.deviceInstances
+        source != null && !Settings.getFavoritesMoved()
+            ? (await source.deviceInstances
                     .where()
                     .favoriteEqualTo(true)
                     .idProperty()
@@ -250,8 +254,8 @@ class DevicesService {
     }
 
     if (isar != null) {
-      await AccountEpoch.writeIfCurrent(
-          isar!, epoch, () => isar!.collection<DeviceInstance>().put(device));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.deviceInstances.put(device));
     }
     if (epoch == AccountEpoch.current) AppState().noteDevices([device]);
     return;

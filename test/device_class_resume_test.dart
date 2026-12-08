@@ -18,6 +18,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/services/account_permissions.dart';
 import 'package:mobile_app/services/device_classes.dart';
 import 'package:mobile_app/services/device_types.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
@@ -31,7 +32,12 @@ void main() {
     await setUpGoldenEnvironment();
   });
 
+  // A resume also checks the account's permissions; answered at once, so the
+  // check leaves no request pending in the fake clock.
+  setUp(() => AccountPermissions.ask = (actions) async => [for (final _ in actions) true]);
+
   tearDown(() {
+    AccountPermissions.instance.resetForTest();
     AppState().fetchDeviceTypes = (maxAge, {serveStale}) =>
         DeviceTypesService.getDeviceTypes(null, maxAge, serveStale);
     AppState().fetchDeviceClasses = (maxAge, {serveStale}) =>

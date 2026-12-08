@@ -82,9 +82,12 @@ Future<void> _prepareControls() async {
   await AppInitializer.settleSecureStorageMarks(android: Platform.isAndroid);
   // Not AppInitializer.openCache, which also finishes a pending account wipe:
   // that is a write, and the app does it on its own start. An instance the
-  // app's engine in this process opened is shared.
-  isar ??= await IsarService().db;
-  // Cloud commands take their headers from it.
+  // app's engine in this process opened is shared. The pipe follows the
+  // account the app signals on every call.
+  await AccountDb.followSignal();
+  // Cloud commands take their headers, API and platform from it: those of the
+  // account signalled, not of the one this engine's stale settings name.
+  await Auth().follow(AccountDb.followed!);
   await Auth().init();
   await NativePipe.loadForControls();
 }

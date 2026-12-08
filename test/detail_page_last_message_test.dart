@@ -42,9 +42,10 @@ void main() {
       (tester) async {
     stateTimeClock = () => DateTime.utc(2026, 11, 6, 15, 59, 59);
     final backend = FakeBackend();
-    backend.serveJson('POST', '/device-command/commands/batch', 200, [
-      {'status_code': 200, 'message': 230, 'time': '2026-11-06T15:47:59Z'},
-      {'status_code': 200, 'message': 4, 'time': '2026-11-06T15:20:59Z'},
+    // Readings of a platform device come from the stored last values.
+    backend.serveJson('POST', '/db/v3/last-values', 200, [
+      {'value': 230, 'time': '2026-11-06T15:47:59Z'},
+      {'value': 4, 'time': '2026-11-06T15:20:59Z'},
     ]);
     serveGoldenBackend(backend);
     for (final f in ['a', 'b']) {

@@ -15,10 +15,11 @@
  */
 
 import 'package:flutter/material.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/live/live_values.dart';
 import 'package:mobile_app/models/device_instance.dart';
+import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/widgets/shared/slice_position.dart';
 import 'package:mobile_app/widgets/tabs/shared/device_list_item.dart';
 
@@ -33,15 +34,18 @@ void main() {
 
   final made = <RecordingConnection>[];
 
-  setUp(() {
+  setUp(() async {
     made.clear();
     recordConnectionsInto(made);
-    dotenv.env['LIVE_MQTT_URL'] = 'ssl://mqtt.test:28888';
+    // The test account is on optimise, which has a live broker, so the
+    // devices are watched through it.
+    expect(Settings.getPlatform(), same(PlatformConfig.optimise));
+    LiveValues.cloudBrokerUrl = LiveValues.platformBrokerUrl;
     LiveValues.instance.lingerForTest = LiveValues.linger;
   });
 
   tearDown(() {
-    dotenv.env.remove('LIVE_MQTT_URL');
+    LiveValues.cloudBrokerUrl = () => null;
     LiveValues.instance.lingerForTest = Duration.zero;
     restoreConnections();
     resetAppStateForGolden();

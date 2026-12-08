@@ -23,6 +23,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/live/live_values.dart';
 import 'package:mobile_app/live/mqtt_connection.dart';
 import 'package:mobile_app/live/raw_value_source.dart';
@@ -265,6 +266,40 @@ void main() {
       expect(live.hasConnection(LiveValues.cloudRoute), isTrue);
     });
 
+    test("the cloud broker is the platform's of the account in use",
+        () async {
+      live = LiveValues(
+        lingerFor: Duration.zero,
+        certificate: () async => (certPem: 'cert', keyPem: 'key'),
+        contextOf: (_, __) => SecurityContext(),
+        clientId: ([_ = '']) async => 'optimise-app-test',
+      );
+      LiveValues.cloudBrokerUrl = LiveValues.platformBrokerUrl;
+      addTearDown(() async {
+        LiveValues.cloudBrokerUrl = () => null;
+        await Settings.setAccount('test-account');
+        await pinTestServers();
+      });
+
+      // The login choice is not the account's platform.
+      await Settings.setLoginPlatform(PlatformConfig.optimise);
+      await Settings.setAccount('smartador:test-account');
+      final onSmartador = live.watch(cloudDevice);
+      await pumpEventQueue();
+      expect(made.single.host, 'certconnector.smartador.com');
+      expect(made.single.port, 28888);
+      onSmartador.release();
+      await pumpEventQueue();
+
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      await Settings.setAccount('test-account');
+      live.watch(cloudDevice);
+      await pumpEventQueue();
+      expect(made.last.host, 'certconnector.senergy.infai.org');
+      expect(made.last.port, 28888);
+      expect(made.last.subscribed, {cloudTopic});
+    });
+
     test('a presumed session connects only once Auth has read the credentials', () async {
       var certificates = 0;
       live = LiveValues(
@@ -326,7 +361,7 @@ void main() {
       expect(made.single.username, isNull);
     });
 
-    test('without LIVE_MQTT_URL the cloud is off and watch does nothing', () async {
+    test('without a cloud broker the cloud is off and watch does nothing', () async {
       cloudOn = false;
       final handle = live.watch(cloudDevice);
       await pumpEventQueue();
@@ -1069,7 +1104,7 @@ void main() {
       expect([for (var i = 0; i < 8; i++) LiveConnection.backoff(i).inSeconds], [2, 4, 8, 16, 32, 60, 60, 60]);
     });
 
-    test('LIVE_MQTT_URL gives host and port or nothing', () {
+    test('a broker URL gives host and port or nothing', () {
       expect(parseLiveMqttUrl('ssl://certconnector.senergy.infai.org:28888'),
           (host: 'certconnector.senergy.infai.org', port: 28888));
       expect(parseLiveMqttUrl(''), isNull);

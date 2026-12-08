@@ -8,9 +8,12 @@ gets back for each command.
 
 Covers `lib/services/device_commands.dart`: `DeviceCommandsService`, the
 gateway path `DeviceCommandPath` with its endpoint cache, and the platform
-path `DeviceCommandCloud`. Not about what a command carries (the aspect fields
-are in `docs/aspect-lists.md`), and not about how gateways are paired and
-probed; that is `NetworkMixin`, which fills `Network.localGateways`.
+path `DeviceCommandCloud`. Also how `loadStates` reads values, from the stored
+last values or through device-command, and which controls an account is offered
+(`lib/services/account_permissions.dart`). Not about what a command carries
+(the aspect fields are in `docs/aspect-lists.md`), and not about how gateways
+are paired and probed; that is `NetworkMixin`, which fills
+`Network.localGateways`.
 
 ## One batch per network
 
@@ -59,8 +62,13 @@ gateway round.
 ## A platform answer is final
 
 Commands are not idempotent, so a platform batch is never repeated. Its
-answers are written as they come, 513 included. A platform request that fails
-with a `DioException` answers 502 for each command; the message is
+answers are written as they come, 513 included. A batch the platform refuses
+with 403 answers 403 for each command (`notPermittedMessage`). Only a batch
+with a control tells `AccountPermissions` about the account. A refused one
+means it may not send commands, an answered one that it may. A refused read
+says nothing about controls. Any other
+platform request that fails with a `DioException` answers 502 for each
+command; the message is
 `ErrorReporter.offlineMessage` when the platform could not be reached, which
 includes the availability interceptor's rejection in local mode and while the
 platform is marked unreachable (`docs/platform-outage.md`), else
@@ -93,24 +101,113 @@ Command is missing, or when only Last Value is. It reads the list again on
 `ErrorReporter.log`. The panel is the gateway page and the status sheet of a
 network row; the gateway list asks for nothing per row.
 
+## Reading values
+
+`loadStates` (`lib/mixins/device_mixin.dart`) reads a reading of a device
+that no local gateway serves, of a service whose `interaction` is not
+`request`, from the stored last values (`POST /db/v3/last-values`,
+`DbQueryService.lastValues`): value and time in one answer. Accounts without
+the role for device-command can read these. Through device-command go the
+readings of request-only services (they answer only when asked), of devices
+behind a local gateway (whose values need not reach the platform), and of
+groups (one value per member).
+
+The stored value is converted the way device-command answers: into the
+function's preferred characteristic (`Settings.getFunctionPreferredCharacteristicId`),
+without one into the base characteristic of the function's concept
+(`readingCharacteristicId`). The request element then carries
+`sourceCharacteristicId` (the content variable's characteristic),
+`targetCharacteristicId` and `conceptId`, since the platform refuses a target
+without a concept. Nothing is sent when source and target are the same or the
+content variable has no characteristic. A reading that needs a conversion
+while its function or concept is not loaded goes through device-command, as
+does a path with `*`: device-command reads the first element, last-values the
+whole list. A value from last-values is taken as it is, a list of one stays a
+list.
+
+The rule: the stored read never shows less than device-command did. Each
+answer is shown as it arrives. One unknown column fails the whole last-values
+request with 400 (real device types have them, e.g. a flat output named
+`value`, or a table that does not exist yet), a device the account no longer
+reaches with 404. Then every column is asked alone, at most four at a time. A
+column that fails so alone has no stored data and shows empty, unless it asks
+for a conversion, which device-command may still do. It is remembered for the
+account (`_columnsAskedAlone`, dropped when the answer comes from an earlier
+`AccountEpoch`) and asked alone in later loads, so it does not fail the
+others. A 403, any other status, a timeout and a malformed answer hand the
+readings to device-command. The request waits as long as device-command
+(`batchReceiveTimeout`). Only the availability interceptor's rejection, and
+no request while platform calls are off (`docs/platform-outage.md`), leave the
+values empty, as a 502 of device-command would.
+
+A reading gets `DeviceState.readRefused` when device-command refuses it with
+403 and either reads it as its own path (request service, gateway, group) or
+last-values refused it with 403 too. Read through device-command for another
+reason, a 403 shows the reading empty. For a refused reading the
+detail page and the sensor cards show a lock with "No permission", the device
+list the lock alone (`lib/widgets/shared/no_permission.dart`), instead of an
+empty value or a spinner. Writing
+any value clears the mark.
+
 ## Time of the last message
 
-An answer may carry `time` (RFC 3339), set by device-command only when the
-value came from the stored last values; a live device answer and a group
-command carry none. `loadStates` puts it on the reading as
-`DeviceState.lastMessageTime`; a successful answer of a pure request service
-without `time` was just sent by the device and gets the time of the answer.
-Writing a value drops its time. Other readings with a value that still have
-no time after the load are asked from the platform in one `POST /db/v3/last-values`
-(`DbQueryService.lastValues`), after the values are shown and not awaited by
-`loadStates`, and skipped while platform calls are off
-(`docs/platform-outage.md`). One unknown column fails that whole request with
-400 (real device types have them, e.g. a flat output named `value`), so a 400
-is followed by one request per reading, at most four at a time; a column
-refused on its own is left out until the app restarts. Other errors are only
-logged. A time never changes a value or a status.
+A stored value comes with its time. A device-command answer may carry `time`
+(RFC 3339), set by device-command only when the value came from the stored
+last values; a live device answer and a group command carry none. `loadStates`
+puts it on the reading as `DeviceState.lastMessageTime`; a successful answer
+of a pure request service without `time` was just sent by the device and gets
+the time of the answer. Writing a value drops its time. Readings read through
+device-command that have a value but still no time after the load (in
+practice those of devices behind a gateway) are asked from the platform in one
+`POST /db/v3/last-values`, after the values are shown and not awaited by
+`loadStates`, and skipped while platform calls are off. The splitting on 400
+and 404 is the same as for values, but a time lookup remembers no column.
+Other errors are only logged. A time never changes a value or a status.
 The detail page and the sensor cards show it (`StateTimeCaption`); a group
 shows none.
+
+## Controls by permission
+
+`AccountPermissions` asks `POST <api>/ladon/allowed` whether the account may
+`POST /device-command/commands/batch` and `DELETE /notifications-v2/fcm-tokens/...`
+(`GatedAction`). The answer is kept per account: it belongs to the
+`AccountEpoch` it was asked under, so a switch or a logout makes it unknown,
+and an answer that arrives after one is dropped. `AppState.init` asks, which
+runs after every login and switch, and so does every resume. Nothing is asked
+while platform calls are off. A command batch refused with 403 records the
+refusal as well, one the platform answered records that commands are allowed.
+
+Unknown counts as allowed: not asked yet, a failed request, a check the
+platform refuses, a malformed answer. A failed check keeps the answer the
+account had. So a hiccup never hides the controls of an account that has the
+role.
+
+A refusal holds for `AccountPermissions.refusalLifetime` (5 minutes, on a
+monotonic clock), since ladon also answers false when the authorization
+service fails internally. After that, the next look at it (controls shown, a
+command attempted, `ensureChecked`) asks again and keeps the controls hidden
+until the answer. A failed check then makes the stale refusal unknown.
+
+Where command is not allowed, `mayControlDevice` and `mayControlGroup`
+(`lib/shared/unavailability.dart`) are false for every device and group that no
+local gateway serves, and the app offers no control for them: no toggle in the
+device and group rows, no Control section, cards or inline controls on the
+detail page, no switch tile, stepper or action on a sensor card (an on/off pin
+shows its reading as a plain card), no controls in the sensor picker, and none
+listed for the Android device controls, where `setToggle` and `setValue` refuse
+a control added before. Devices and groups behind a local gateway keep their
+controls, since the gateway takes the commands. A command answered with 403 anyway
+toasts "This account may not control this device".
+
+The controls engine (`controlsMain`) lists controls from the answer it has
+(unknown lists them all) and starts the check alongside, so gateway controls
+appear at once without the internet. It forgets the answer when it follows
+another account (`AccountPermissions.forget`). The sensor picker follows an
+answer that arrives while it is open.
+
+The FCM token is not deregistered where that is known to be refused: at a
+logout, at a token change, and for the previous account at a switch, whose
+answer is still the one in use right before the commit.
 
 ## Timeouts
 
@@ -132,12 +229,15 @@ a fresh value from the device.
   ordinary response, which the widgets toast as
   `Error running command: <message>`.
 - `loadStates` (`lib/mixins/device_mixin.dart`) hands each answer to its
-  state's callback as it arrives and notifies that device or group, a 502 as
-  null. It reports only an exception, after which the callbacks not yet
-  answered get null. The device list and the sensors page load the devices
+  state's callback as it arrives and notifies that device or group, any
+  status but 200 as null (see "Reading values"). It reports only an exception
+  of device-command, after which the callbacks not yet answered get null. The device list and the sensors page load the devices
   behind a gateway once the gateway has given their connection state, and the
   others once the platform has, each in its own `loadStates`; the sensors
-  page shows a device or group no card shows yet before its values.
+  page shows a device or group no card shows yet before its values. The
+  detail page asks again for the connection state of a device the list
+  loaded as offline (`refreshConnectionStates`) before its `loadStates`,
+  which reads nothing of an offline device.
 - `toggleDeviceState` (`lib/widgets/tabs/shared/device_state_action.dart`)
   resolves the control from the reading; `toggleThroughControl` takes one the
   caller resolved (the sensors page's group tiles). Both show a spinner, toast
@@ -185,6 +285,10 @@ of the control's function config, the one the dialog works in:
 - allowed values: `SegmentedButton` up to four, else a dropdown, sends on
   selection; picking the shown value again sends nothing;
 - anything else, or a number with no start value: the dialog.
+
+A control with no reading of its own that keeps the dialog opens it on a tap
+anywhere on its row, not only on the button at the end. A row merged with a
+reading opens the reading's chart instead.
 
 The start value is `inlineStartValue`: `controlStartValue` (the one paired
 reading's value, a group's the value all devices share, none when they differ)
@@ -276,10 +380,31 @@ not offered, and the Kotlin side holds the value to the range.
   Firebase and no cache refresh, no view. The handler is set at once and holds
   each call until that is done; a failed start is tried again by the next call.
   What is loaded is read from the cache; a fetch happens for what it lacks. The
-  Hive boxes are opened as the app opens them. Setting `Auth().init()` up writes
-  the account to `settings.box` (`Settings.setAccount`), and constructing
-  `AppState` starts the gateway discovery, which stores a moved address in
-  `mgw.box`; the engine runs no other Hive write of its own.
+  Hive boxes are opened as the app opens them. The engine writes no account
+  records or marks (`Settings` refuses them while it follows a signal), and of
+  the secure storage only the credentials a refresh returns, see "Following
+  the account in use". Constructing `AppState` starts the gateway discovery,
+  which stores a moved address in `mgw.box`; the engine runs no other Hive
+  write of its own.
+- **Following the account in use.** The engine's copy of the settings is
+  stale, so it does not ask it which account is in use. The app writes a signal
+  file (`active_account_slot`, `ActiveSlotSignal`) whenever the account in use
+  changes: at a switch, a sign-in that changes the account and a logout (then
+  "none"). It holds the slot, the account key, the platform and the API and
+  auth server URLs of that platform. At the start and before every call
+  (`NativePipe._followAccount`) the engine reads it and uses that account's
+  database (`AccountDb.followSignal`), credentials, platform and servers
+  (`Auth.follow`). When the slot changed, what was loaded from the previous
+  account is dropped and loaded again from the cache. While the signal says that
+  no account is in use, every call fails. The app does not delete a slot that
+  is still signalled, and the engine stores refreshed credentials only while
+  the signal still names that slot and account. Known remaining risks:
+  there is no lock across the two isolates between the check of the signal and
+  the write of renewed credentials, so a logout in that gap can be followed by
+  the engine storing credentials again that the app has just deleted; and the
+  URLs in the signal are those at the time of the last switch, so a server
+  address overridden in the diagnostics afterwards is not seen by the engine
+  until the next one.
 - **One engine at a time.** Service and app run in one process, and Hive's
   file lock does not separate two Dart isolates in it: each would keep its own
   copy of a box, read the other's changes only after a restart, and after a

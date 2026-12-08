@@ -32,6 +32,7 @@ void main() {
   tearDown(() {
     Auth().loggedIn = false;
     Auth().presumed = false;
+    Auth().fallingBackForTest = false;
     resetAppStateForGolden();
     resetGoldenBackend();
   });
@@ -94,6 +95,40 @@ void main() {
     await tester.pump();
     expect(find.byType(DeviceTabs), findsNothing);
     expect(find.byType(TextFormField), findsWidgets);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets("no tabs are mounted while another account takes over from one "
+      "Keycloak ended", (tester) async {
+    final backend = FakeBackend();
+    backend.serveJson("GET", "/device-repository/device-groups", 200, []);
+    backend.serveJson("GET", "/device-repository/extended-hubs", 200, []);
+    backend.serveJson("GET", "/device-repository/extended-devices", 200, []);
+    serveGoldenBackend(backend);
+    await warmUpMgwStorage(tester);
+    Auth().isInitialized = true;
+    Auth().loggedIn = true;
+
+    await pumpGolden(tester, const Home(), dark: false);
+    expect(find.byType(DeviceTabs), findsOneWidget);
+
+    // Still signed in, the session in use ended.
+    Auth().fallingBackForTest = true;
+    AccountEpoch.advance();
+    Auth().notifyListeners();
+    await tester.pump();
+    expect(find.byType(DeviceTabs), findsNothing);
+    expect(find.byType(TextFormField), findsNothing, reason: "no login form");
+    final requests = backend.requests.length;
+    await tester.pump(const Duration(seconds: 1));
+    expect(backend.requests, hasLength(requests));
+
+    // The switch.
+    Auth().fallingBackForTest = false;
+    AccountEpoch.advance();
+    Auth().notifyListeners();
+    await tester.pump();
+    expect(find.byType(DeviceTabs), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
   });
 }

@@ -25,7 +25,7 @@ import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/auth.dart';
 
 class FunctionsService {
-  static String uri =
+  static String get uri =>
       '${Settings.getApiUrl() ?? 'localhost'}/device-repository/functions';
 
   static Future<List<PlatformFunction>> getFunctions(

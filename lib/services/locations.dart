@@ -82,8 +82,8 @@ class LocationService {
       cont = add.length == 9999;
     }
     if (isar != null) {
-      await AccountEpoch.writeIfCurrent(
-          isar!, epoch, () => isar!.locations.putAll(locations));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.locations.putAll(locations));
     }
     return locations.map((e) => e.initImage()).toList(growable: false);
   }
@@ -109,8 +109,8 @@ class LocationService {
 
     final savedLocation = Location.fromJson(resp.data);
     if (isar != null) {
-      await AccountEpoch.writeIfCurrent(
-          isar!, epoch, () => isar!.locations.put(savedLocation));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.locations.put(savedLocation));
     }
     return savedLocation.initImage();
   }
@@ -135,13 +135,14 @@ class LocationService {
     }
     final savedLocation = Location.fromJson(resp.data);
     if (isar != null) {
-      await AccountEpoch.writeIfCurrent(
-          isar!, epoch, () => isar!.locations.put(savedLocation));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.locations.put(savedLocation));
     }
     return savedLocation.initImage();
   }
 
   static Future<void> deleteLocation(String id) async {
+    final epoch = AccountEpoch.current;
     String uri =
         '${Settings.getApiUrl() ?? 'localhost'}/device-manager/locations/$id';
 
@@ -155,9 +156,8 @@ class LocationService {
     }
 
     if (isar != null) {
-      await isar!.writeTxn(() async {
-        await isar!.locations.delete(fastHash(id));
-      });
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.locations.delete(fastHash(id)));
     }
 
     return;

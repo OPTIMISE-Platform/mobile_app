@@ -27,6 +27,8 @@ import 'package:mobile_app/models/device_command_response.dart';
 import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/models/device_state.dart';
 import 'package:mobile_app/models/device_type.dart';
+import 'package:mobile_app/models/mgw.dart';
+import 'package:mobile_app/models/network.dart';
 import 'package:mobile_app/models/service.dart';
 import 'package:mobile_app/services/api_available.dart';
 
@@ -68,6 +70,13 @@ void main() {
     return d;
   }
 
+  /// Puts [d] behind a local gateway, whose readings device-command answers.
+  void behindGateway(DeviceInstance d) {
+    AppState().networks.add(Network('network-1', 'Home', false, [d.local_id], [],
+        DeviceConnectionStatus.online, '', 'owner-1')
+      ..localGateways = [MGW('gw.local', 'gw', '', '10.0.0.2', networkId: 'network-1')]);
+  }
+
   List<dynamic> sentBody(String path) {
     final sent = backend.requests.where((r) => r.uri.path == path).toList();
     expect(sent, hasLength(1), reason: 'requests to $path');
@@ -97,6 +106,8 @@ void main() {
   test('a state takes its time from the batch answer, the rest from last-values',
       () async {
     final d = device(['a', 'b']);
+    // Platform devices read value and time from last-values in one go.
+    behindGateway(d);
     backend.serveJson('POST', _batch, 200, [
       {'status_code': 200, 'message': 1, 'time': '2026-11-06T15:47:59Z'},
       {'status_code': 200, 'message': 2},
@@ -121,6 +132,7 @@ void main() {
 
   test('no last-values request when every state has its time', () async {
     final d = device(['a']);
+    behindGateway(d);
     backend.serveJson('POST', _batch, 200, [
       {'status_code': 200, 'message': 1, 'time': '2026-11-06T15:47:59Z'},
     ]);
@@ -151,7 +163,7 @@ void main() {
     expect(d.states[2].lastMessageTime, DateTime.utc(2026, 11, 6, 11));
   });
 
-  test('a refused request is asked column by column; a refused column is left out next time',
+  test('a refused request is asked column by column; a time lookup remembers no column',
       () async {
     final columnsBackend = _ColumnsBackend(refused: {'bad'});
     serveGoldenBackend(columnsBackend);
@@ -174,9 +186,9 @@ void main() {
     columnsBackend.bodies.clear();
     await AppState().loadMissingStateTimes([d]);
 
-    expect(columnsBackend.bodies, [
-      ['a', 'c']
-    ]);
+    // The columns of gateway devices are asked here, which say nothing about
+    // how the readings of platform devices are asked.
+    expect(columnsBackend.bodies.first, ['a', 'bad', 'c']);
   });
 
   test('a device the platform no longer grants (404) is split off like a refused column',

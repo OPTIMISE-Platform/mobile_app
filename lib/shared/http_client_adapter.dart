@@ -19,6 +19,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
+import 'package:mobile_app/shared/token_guard.dart';
 
 class AppHttpClientAdapter implements HttpClientAdapter {
   /// Set only by golden/unit tests. Checked on every fetch, not cached at
@@ -55,8 +56,12 @@ class AppHttpClientAdapter implements HttpClientAdapter {
     _adapter.close(force: force);
   }
 
+  /// Every Dio request passes here, also those of the hand-built clients and
+  /// those a test answers, so [TokenGuard] is checked here.
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future? cancelFuture) {
+    final refusal = TokenGuard.refusal(options);
+    if (refusal != null) return Future.error(refusal);
     return (testOverride ?? _adapter).fetch(options, requestStream, cancelFuture);
   }
 }

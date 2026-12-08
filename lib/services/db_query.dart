@@ -77,18 +77,17 @@ class DbQueryService {
 
   /// The newest time and value of each of [columns], in order; an entry is null
   /// when the platform has no row for it. One unknown column fails the whole
-  /// request with a non-200 answer.
-  static Future<List<({DateTime? time, dynamic value})?>> lastValues(
-      List<({String deviceId, String serviceId, String columnName})> columns) async {
+  /// request with a non-200 answer. [receiveTimeout] replaces the client's
+  /// default.
+  static Future<List<({DateTime? time, dynamic value})?>> lastValues(List<LastValueColumn> columns,
+      {Duration? receiveTimeout}) async {
     final url = '${Settings.getApiUrl() ?? 'localhost'}/db/v3/last-values';
     final headers = await Auth().getHeaders();
 
     final dio = await DioFactory.create(DioConfig.standard);
     final resp = await dio.post<List<dynamic>>(url,
-        options: Options(headers: headers),
-        data: json.encode([
-          for (final c in columns) {"deviceId": c.deviceId, "serviceId": c.serviceId, "columnName": c.columnName}
-        ]));
+        options: Options(headers: headers, receiveTimeout: receiveTimeout),
+        data: json.encode([for (final c in columns) c.toJson()]));
     if (resp.statusCode == null || resp.data == null || resp.statusCode != 200) {
       throw UnexpectedStatusCodeException(resp.statusCode, url);
     }
@@ -99,4 +98,32 @@ class DbQueryService {
             : null
     ];
   }
+}
+
+/// One value asked from last-values (timescale-wrapper `LastValuesRequestElement`).
+/// With [targetCharacteristicId] the platform converts the value from
+/// [sourceCharacteristicId] over the conversions of [conceptId]. It refuses a
+/// target without a concept.
+class LastValueColumn {
+  final String deviceId, serviceId, columnName;
+  final String? sourceCharacteristicId, targetCharacteristicId, conceptId;
+
+  const LastValueColumn(this.deviceId, this.serviceId, this.columnName)
+      : sourceCharacteristicId = null,
+        targetCharacteristicId = null,
+        conceptId = null;
+
+  const LastValueColumn.converted(this.deviceId, this.serviceId, this.columnName,
+      {required String this.sourceCharacteristicId,
+      required String this.targetCharacteristicId,
+      required String this.conceptId});
+
+  Map<String, dynamic> toJson() => {
+        "deviceId": deviceId,
+        "serviceId": serviceId,
+        "columnName": columnName,
+        if (sourceCharacteristicId != null) "sourceCharacteristicId": sourceCharacteristicId,
+        if (targetCharacteristicId != null) "targetCharacteristicId": targetCharacteristicId,
+        if (conceptId != null) "conceptId": conceptId,
+      };
 }

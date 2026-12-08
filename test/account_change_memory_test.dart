@@ -25,6 +25,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/app_initializer.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/config/platforms.dart';
 import 'package:mobile_app/mixins/notification_mixin.dart';
 import 'package:mobile_app/models/notification.dart' as app;
 import 'package:mobile_app/models/device_class.dart';
@@ -39,6 +40,7 @@ import 'package:mobile_app/services/mgw/storage.dart';
 import 'package:hive/hive.dart';
 import 'package:mobile_app/services/settings.dart';
 import 'package:mobile_app/shared/account_epoch.dart';
+import 'package:mobile_app/shared/isar.dart';
 
 import 'fake_auth_server.dart';
 import 'fake_backend.dart';
@@ -238,6 +240,8 @@ void main() {
     backend = FakeBackend();
     serveGoldenBackend(backend);
     await Settings.clear();
+    // A refresh goes only to the auth server of the platform, here the fake.
+    await pinTestServers();
     await Settings.setAccount("a");
     Auth.serverAvailableOverride = () async => false;
     messaging
@@ -469,6 +473,26 @@ void main() {
       }
     });
 
+    test("recording the sub again keys it by the platform of the session's "
+        "account, not by a login choice changed since", () async {
+      var wipes = 0;
+      CacheHelper.beforeAccountWipeForTest = () => wipes++;
+      final epoch = AccountEpoch.current;
+
+      await Auth().rememberAccountForTest("a");
+      expect(Settings.getAccount(), "a");
+      expect(AccountEpoch.current, epoch);
+      expect(wipes, 0);
+
+      // The same sub on another platform signs in as its own session, which
+      // the add-account tests in auth_accounts_test cover.
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      await Auth().rememberAccountForTest("a");
+      expect(Settings.getAccount(), "a");
+      expect(AccountEpoch.current, epoch);
+      expect(wipes, 0);
+    });
+
     test("the switch writes the new key before it wipes, and records the "
         "token deletion before it resets", () async {
       String? keyAtWipe;
@@ -489,7 +513,7 @@ void main() {
       await Settings.setAccountWipePending(true);
       await Settings.setCacheUpdated("devices");
 
-      await AppInitializer.openCache(() async => null);
+      await AppInitializer.openCache(() async => AccountDb.useForTest(null));
 
       expect(Settings.getAccountWipePending(), isFalse);
       expect(Settings.getCacheUpdated("devices"), isNull);
@@ -839,6 +863,64 @@ void main() {
       await AppState().handleQueuedMessages();
 
       expect(AppState().notifications.map((n) => n.id), ["n-a"]);
+    });
+
+    test("on another platform a message is compared by the account key its "
+        "sub has there", () async {
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      await Settings.setAccount(PlatformConfig.smartador.accountKey("a"));
+      await NotificationMixin.queueRemoteMessage(_update("n-a", "a"));
+      await NotificationMixin.queueRemoteMessage(_update("n-b", "b"));
+      await NotificationMixin.queueRemoteMessage(_update("n-key", "smartador:a"));
+
+      await AppState().handleQueuedMessages();
+
+      expect(AppState().notifications.map((n) => n.id), ["n-a"]);
+    });
+
+    test("a message is compared by the platform of the account in use, not "
+        "of the login choice", () async {
+      // As after adding a smartador account and switching back.
+      await Settings.setAccount("a");
+      await Settings.setLoginPlatform(PlatformConfig.smartador);
+      await NotificationMixin.queueRemoteMessage(_update("n-a", "a"));
+
+      await AppState().handleQueuedMessages();
+
+      expect(AppState().notifications.map((n) => n.id), ["n-a"]);
+    });
+
+    test("a deletion is not sent once the account changed while it waited "
+        "for the headers", () async {
+      const path = "/notifications-v2/notifications";
+      backend.serveJson("DELETE", path, 200, null);
+      final headers = Completer<void>();
+      Auth.headersOverride = () async {
+        await headers.future;
+        return {"authorization": "Bearer t"};
+      };
+
+      final deletion = AppState().deleteNotifications(["n-a"]);
+      AccountEpoch.advance();
+      headers.complete();
+      await deletion;
+      expect(requestsTo("DELETE", path), 0);
+
+      await AppState().deleteNotifications(["n-a"]);
+      expect(requestsTo("DELETE", path), 1, reason: "under its own account");
+    });
+
+    test("a deletion chosen before an account change is not sent after it",
+        () async {
+      const path = "/notifications-v2/notifications";
+      backend.serveJson("DELETE", path, 200, null);
+      Auth.headersOverride = () async => {"authorization": "Bearer t"};
+
+      final chosenUnder = AccountEpoch.current;
+      AccountEpoch.advance();
+      await AppState().deleteNotifications(["n-a"], epoch: chosenUnder);
+
+      expect(requestsTo("DELETE", path), 0);
     });
 
     test("messages queued until the deletion ended are dropped with it",

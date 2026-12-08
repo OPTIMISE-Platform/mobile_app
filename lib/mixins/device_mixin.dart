@@ -27,6 +27,7 @@ import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/models/device_search_filter.dart';
 import 'package:mobile_app/models/device_type.dart';
 import 'package:dio/dio.dart';
+import 'package:mobile_app/exceptions/api_unavailable_exception.dart';
 import 'package:mobile_app/exceptions/unexpected_status_code_exception.dart';
 import 'package:mobile_app/models/device_state.dart';
 import 'package:mobile_app/services/api_available.dart';
@@ -38,6 +39,8 @@ import 'package:mobile_app/services/device_types.dart';
 import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/services/mgw_device_manager.dart';
 import 'package:mobile_app/services/settings.dart';
+import 'package:mobile_app/shared/characteristic_conversion.dart';
+import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/shared/unavailability.dart';
 import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
@@ -60,9 +63,11 @@ mixin DeviceMixin on ChangeNotifier {
   final List<DeviceInstance> devices = [];
   final _devicesMutex = Mutex();
 
-  /// Columns last-values refused on their own (`device|service|path`); left
-  /// out of later requests, since one of them fails a whole request.
-  final Set<String> _refusedTimeColumns = {};
+  /// Columns last-values answered 400 or 404 on their own
+  /// (`device|service|path`): later loads ask each alone, since one of them
+  /// fails a whole request. Per account: a 404 is about a device this account
+  /// no longer reaches.
+  final Set<String> _columnsAskedAlone = {};
 
   /// Columns a time request is running for; a load meanwhile does not ask
   /// for them again.
@@ -746,6 +751,20 @@ mixin DeviceMixin on ChangeNotifier {
     ]);
   }
 
+  /// Asks again for the connection state of [devices]: the gateway for those
+  /// behind one, the platform for the others. A page opened from a list must
+  /// not go by the state the list loaded, which may be old by then.
+  Future<void> refreshConnectionStates(List<DeviceInstance> devices) async {
+    bool local(DeviceInstance d) => d.network?.localGateways?.isNotEmpty == true;
+    final behindGateway = devices.where(local).toList(growable: false);
+    await Future.wait([
+      if (behindGateway.isNotEmpty)
+        MgwDeviceManager.updateDeviceConnectionStatusFromMgw(behindGateway),
+      _refreshPlatformConnectionStatuses(
+          devices.where((d) => !local(d)).toList(growable: false)),
+    ]);
+  }
+
   /// Copies the connection state of [source] onto the matching entries of
   /// [target] and tells each one it changed.
   ///
@@ -807,9 +826,16 @@ mixin DeviceMixin on ChangeNotifier {
   // States
   // ---------------------------------------------------------------------------
 
-  /// Each answer is handed to its state's callback as soon as its batch
-  /// returns, and the device or group it belongs to is notified, so values
-  /// from a gateway do not wait for the platform.
+  /// Each answer is handed to its state's callback as soon as it is in, and
+  /// the device or group it belongs to is notified, so values from a gateway
+  /// do not wait for the platform.
+  ///
+  /// Readings of platform devices come from the stored last values with their
+  /// time ([_readsStored]). Request-only services, devices behind a local
+  /// gateway, groups and what last-values cannot answer are asked through
+  /// device-command. A reading device-command refuses with 403 is marked
+  /// [DeviceState.readRefused], one that came from last-values only when
+  /// last-values refused it too.
   Future<void> loadStates(
       List<DeviceInstance> devices,
       List<DeviceGroup> groups, [
@@ -842,98 +868,240 @@ mixin DeviceMixin on ChangeNotifier {
       return;
     }
 
-    // A callback runs once, with the first answer for its command.
+    // A callback runs once, with the first answer for its reading.
     final delivered = List<bool>.filled(commandCallbacks.length, false);
-    void deliver(int i, DeviceCommandResponse response) {
+    void deliver(int i, DeviceCommandResponse response, {required bool stored, required bool markRefused}) {
       if (delivered[i]) return;
       delivered[i] = true;
+      final cb = commandCallbacks[i];
       if (response.status_code == 200) {
         // After the value: setting a value drops its time.
-        commandCallbacks[i].callback(response.message);
-        commandCallbacks[i].onTime?.call(response.lastMessageTime ?? _liveAnswerTime(commandCallbacks[i].command));
+        (stored ? cb.storedCallback ?? cb.callback : cb.callback)(response.message);
+        cb.onTime?.call(response.lastMessageTime ?? _liveAnswerTime(cb.command));
       } else {
         _logger.e('${response.status_code}: ${response.message}');
-        commandCallbacks[i].callback(null);
+        cb.callback(null);
+        // After the callback, whose value write clears the mark.
+        if (response.status_code == 403 && markRefused) cb.state?.readRefused = true;
       }
     }
 
-    List<DeviceCommandResponse>? result;
-    try {
-      result = await DeviceCommandsService.runCommands(
-        commandCallbacks.map((e) => e.command).toList(growable: false),
-        true,
-        (answers) {
-          final touched = <void Function()>{};
-          answers.forEach((i, response) {
-            deliver(i, response);
-            touched.add(owners[i]);
-          });
-          for (final notify in touched) {
-            notify();
-          }
-        },
-      );
-    } catch (e, s) {
-      // One catch: the two used to differ only in their message, and the one
-      // on ApiUnavailableException never ran anyway - that exception only ever
-      // arrives wrapped in a DioException.
-      ErrorReporter.report('failed to loadStates', e, s);
+    void deliverAll(Map<int, DeviceCommandResponse> answers, {bool stored = false, bool markRefused = true}) {
+      final touched = <void Function()>{};
+      answers.forEach((i, response) {
+        deliver(i, response, stored: stored, markRefused: markRefused);
+        touched.add(owners[i]);
+      });
+      for (final notify in touched) {
+        notify();
+      }
     }
 
-    assert(result == null || result.length == commandCallbacks.length);
-    // Only what was not handed over yet; after a failure that is null.
+    final stored = <int>[], commanded = <int>[];
     for (var i = 0; i < commandCallbacks.length; i++) {
-      deliver(i, result?[i] ?? DeviceCommandResponse(200, null));
+      (_readsStored(commandCallbacks[i]) ? stored : commanded).add(i);
     }
+
+    // A 403 marks a reading refused only where device-command is its own path
+    // or last-values refused it too: else the reading may still be readable.
+    Future<void> byCommand(List<int> indices, {bool markRefused = true}) async {
+      if (indices.isEmpty) return;
+      try {
+        await DeviceCommandsService.runCommands(
+          [for (final i in indices) commandCallbacks[i].command],
+          true,
+          (answers) => deliverAll(
+              {for (final e in answers.entries) indices[e.key]: e.value},
+              markRefused: markRefused),
+        );
+      } catch (e, s) {
+        // One catch: ApiUnavailableException only ever arrives wrapped in a
+        // DioException.
+        ErrorReporter.report('failed to loadStates', e, s);
+      }
+    }
+
+    Future<void> fromStore() async {
+      if (stored.isEmpty) return;
+      final fallbacks = <Future<void>>[];
+      try {
+        await _readStoredValues(
+          [for (final i in stored) commandCallbacks[i].state!],
+          (answers) => deliverAll(
+              {for (final e in answers.entries) stored[e.key]: e.value},
+              stored: true),
+          (indices, {required refused}) => fallbacks.add(
+              byCommand([for (final i in indices) stored[i]], markRefused: refused)),
+        );
+      } catch (e, s) {
+        // What was not handed over gets no value, below, and keeps no spinner.
+        ErrorReporter.log('Could not read the stored values', e, s);
+      }
+      await Future.wait(fallbacks);
+    }
+
+    await Future.wait([byCommand(commanded), fromStore()]);
+
+    // What was not handed over yet, after a failure, has no value.
+    deliverAll({
+      for (var i = 0; i < commandCallbacks.length; i++)
+        if (!delivered[i]) i: DeviceCommandResponse(502, 'no answer')
+    });
     _notifyEntities(devices, groups);
     // After the values are shown, and not awaited: a time never delays them.
-    unawaited(loadMissingStateTimes(devices, limitToFunctionIds));
+    // A stored value came with its time, so only device-command answers are
+    // asked for one.
+    unawaited(_loadMissingStateTimes([
+      for (final i in commanded)
+        if (commandCallbacks[i].state case final s?) s
+    ]));
+  }
+
+  /// Whether the reading of [cb] is taken from the stored last values: one of
+  /// a device the platform serves, of a service that sends events. A request
+  /// service answers only when asked, and a gateway's values may never reach
+  /// the platform.
+  bool _readsStored(CommandCallback cb) {
+    final state = cb.state, device = cb.command.deviceInstance;
+    if (state == null || device == null || cb.command.group_id != null) return false;
+    if (state.deviceId == null || state.serviceId == null || state.path == null) return false;
+    if (device.network?.localGateways?.isNotEmpty == true) return false;
+    return !_isRequestOnly(device, state.serviceId!);
+  }
+
+  /// The last-values column of [state], converted the way device-command
+  /// answers: into the function's preferred characteristic, else its
+  /// concept's base. Null where only device-command answers as before: a
+  /// path with `*`, which it reads as the first element where last-values
+  /// gives the whole list, and a conversion whose function or concept is not
+  /// loaded, which would show the unconverted value.
+  LastValueColumn? _storedColumnOf(DeviceState state) {
+    final path = state.path!;
+    if (path.contains('*')) return null;
+    final plain = LastValueColumn(state.deviceId!, state.serviceId!, path);
+    final source = state.characteristicId;
+    if (source == null || source.isEmpty) return plain;
+    final function = AppState().platformFunctions[state.functionId];
+    if (function == null) return null;
+    final conceptId = function.concept_id;
+    final target = readingCharacteristicId(state.functionId);
+    if (target == source || (target == null && conceptId.isEmpty)) return plain;
+    // The platform refuses a target without a concept.
+    if (target == null || conceptId.isEmpty) return null;
+    return LastValueColumn.converted(state.deviceId!, state.serviceId!, path,
+        sourceCharacteristicId: source, targetCharacteristicId: target, conceptId: conceptId);
+  }
+
+  /// Reads [states] from last-values and hands each answer to [onAnswers] as
+  /// it arrives, keyed by index into [states] and shaped as device-command
+  /// gives it. A column without stored data answers an empty value. What
+  /// last-values cannot answer goes to [viaCommand], with [refused] when it
+  /// answered 403, so device-command shows no less than it did before.
+  Future<void> _readStoredValues(
+      List<DeviceState> states,
+      void Function(Map<int, DeviceCommandResponse> answers) onAnswers,
+      void Function(List<int> indices, {required bool refused}) viaCommand) async {
+    if (ApiAvailableService.platformCallsOff) {
+      // What device-command answers a read the interceptor refuses.
+      onAnswers({
+        for (var i = 0; i < states.length; i++) i: DeviceCommandResponse(502, ErrorReporter.offlineMessage)
+      });
+      return;
+    }
+    final epoch = AccountEpoch.current;
+    final asked = <int>[], unanswerable = <int>[];
+    final columns = <LastValueColumn>[];
+    for (var i = 0; i < states.length; i++) {
+      final column = _storedColumnOf(states[i]);
+      if (column == null) {
+        unanswerable.add(i);
+      } else {
+        asked.add(i);
+        columns.add(column);
+      }
+    }
+    if (unanswerable.isNotEmpty) viaCommand(unanswerable, refused: false);
+    if (asked.isEmpty) return;
+    await _lastValues(columns, [for (final i in asked) _columnKey(states[i])], (reads) {
+      final answers = <int, DeviceCommandResponse>{};
+      final refused = <int>[], failed = <int>[];
+      reads.forEach((n, read) {
+        final i = asked[n];
+        switch (read.failure) {
+          case null:
+            answers[i] = DeviceCommandResponse(200, read.row?.value,
+                time: read.row?.time?.toUtc().toIso8601String());
+          // A converted column may have failed for its conversion, which
+          // device-command can do.
+          case _ReadFailure.noData when columns[n].targetCharacteristicId == null:
+            answers[i] = DeviceCommandResponse(200, null);
+          case _ReadFailure.offline:
+            answers[i] = DeviceCommandResponse(502, ErrorReporter.offlineMessage);
+          case _ReadFailure.refused:
+            refused.add(i);
+          case _ReadFailure.noData || _ReadFailure.other:
+            failed.add(i);
+        }
+      });
+      if (answers.isNotEmpty) onAnswers(answers);
+      if (refused.isNotEmpty) viaCommand(refused, refused: true);
+      if (failed.isNotEmpty) viaCommand(failed, refused: false);
+    }, rememberUnder: epoch);
   }
 
   /// Asks the platform for the time of the stored value of every reading of
   /// [devices] that has a value but no time after a load. A failure leaves the
   /// times empty and changes no value.
-  ///
+  @visibleForTesting
+  Future<void> loadMissingStateTimes(List<DeviceInstance> devices, [List<String>? limitToFunctionIds]) =>
+      _loadMissingStateTimes([
+        for (final device in devices)
+          for (final s in device.states)
+            if (limitToFunctionIds == null || limitToFunctionIds.contains(s.functionId)) s
+      ]);
+
   /// Readings of a pure request service are left out: their time is the time
   /// of the answer, and the stored row may still be an older one.
-  Future<void> loadMissingStateTimes(List<DeviceInstance> devices, [List<String>? limitToFunctionIds]) async {
+  Future<void> _loadMissingStateTimes(List<DeviceState> candidates) async {
     if (ApiAvailableService.platformCallsOff) return;
     final states = [
-      for (final device in devices)
-        for (final s in device.states)
-          if (!s.isControlling &&
-              s.value != null &&
-              s.lastMessageTime == null &&
-              s.deviceId != null &&
-              s.serviceId != null &&
-              s.path != null &&
-              !_isRequestOnly(device, s.serviceId!) &&
-              !_refusedTimeColumns.contains(_timeColumnKey(s)) &&
-              !_timeColumnsInFlight.contains(_timeColumnKey(s)) &&
-              (limitToFunctionIds == null || limitToFunctionIds.contains(s.functionId)))
-            s
+      for (final s in candidates)
+        if (!s.isControlling &&
+            s.value != null &&
+            s.lastMessageTime == null &&
+            s.deviceInstance != null &&
+            s.deviceId != null &&
+            s.serviceId != null &&
+            s.path != null &&
+            !_isRequestOnly(s.deviceInstance!, s.serviceId!) &&
+            !_columnsAskedAlone.contains(_columnKey(s)) &&
+            !_timeColumnsInFlight.contains(_columnKey(s)))
+          s
     ];
     if (states.isEmpty) return;
-    final keys = [for (final s in states) _timeColumnKey(s)];
+    final keys = [for (final s in states) _columnKey(s)];
     final writes = [for (final s in states) s.valueWrites];
     _timeColumnsInFlight.addAll(keys);
-    final List<DateTime?>? times;
+    final reads = <int, _ColumnRead>{};
     try {
-      times = await _lastValueTimes(states);
+      await _lastValues(
+          [for (final s in states) LastValueColumn(s.deviceId!, s.serviceId!, s.path!)], keys, reads.addAll);
     } finally {
       _timeColumnsInFlight.removeAll(keys);
     }
-    if (times == null) return;
     for (var i = 0; i < states.length; i++) {
+      final read = reads[i];
       // A value written meanwhile is newer than the row this time belongs to.
-      if (states[i].valueWrites == writes[i]) states[i].lastMessageTime ??= times[i];
+      if (read != null && read.failure == null && states[i].valueWrites == writes[i]) {
+        states[i].lastMessageTime ??= read.row?.time;
+      }
     }
     for (final d in {for (final s in states) s.deviceInstance}) {
       d?.notifyStateChanged();
     }
   }
 
-  static String _timeColumnKey(DeviceState s) => '${s.deviceId}|${s.serviceId}|${s.path}';
+  static String _columnKey(DeviceState s) => '${s.deviceId}|${s.serviceId}|${s.path}';
 
   /// A request service answers only when asked, so an answer without a stored
   /// time was just sent by the device: its time is now.
@@ -956,46 +1124,80 @@ mixin DeviceMixin on ChangeNotifier {
         _ => null,
       };
 
-  /// One request for all [states]. If one entry can fail the whole request
-  /// ([_refusesOneEntry]), each state is asked alone (at most 4 at a time), so
-  /// that entry costs only its own time. Null when nothing was read.
-  Future<List<DateTime?>?> _lastValueTimes(List<DeviceState> states) async {
-    Future<List<DateTime?>> query(List<DeviceState> part) async {
-      final answers = await DbQueryService.lastValues([
-        for (final s in part) (deviceId: s.deviceId!, serviceId: s.serviceId!, columnName: s.path!)
-      ]);
+  /// What a failed request of one column means for it.
+  static _ReadFailure _failureOf(Object e) {
+    if (e is DioException && e.error is ApiUnavailableException) return _ReadFailure.offline;
+    final status = _statusOf(e);
+    if (status == 403) return _ReadFailure.refused;
+    if (_refusesOneEntry(status)) return _ReadFailure.noData;
+    return _ReadFailure.other;
+  }
+
+  /// Asks last-values for [columns], whose [_columnKey]s are [keys], and hands
+  /// each read to [onReads] as it arrives, keyed by index into [columns].
+  ///
+  /// One request takes the columns not in [_columnsAskedAlone]. If it fails
+  /// for a status one entry can cause ([_refusesOneEntry]), each column is
+  /// asked alone, at most 4 at a time, so that entry costs only itself. A
+  /// column failing so alone is [_ReadFailure.noData] and, when
+  /// [rememberUnder] is the account epoch still in use, asked alone from then
+  /// on. Any other failure fails every column of the request alike.
+  Future<void> _lastValues(List<LastValueColumn> columns, List<String> keys,
+      void Function(Map<int, _ColumnRead> reads) onReads, {int? rememberUnder}) async {
+    // As long as device-command waits, which it replaces.
+    Future<List<_ColumnRead>> query(List<LastValueColumn> part) async {
+      final answers = await DbQueryService.lastValues(part, receiveTimeout: batchReceiveTimeout);
       if (answers.length != part.length) {
         throw StateError('last-values answered ${answers.length} entries for ${part.length} columns');
       }
-      return [for (final a in answers) a?.time];
+      return [for (final a in answers) (row: a, failure: null)];
     }
 
-    try {
-      return await query(states);
-    } catch (e, s) {
-      if (!_refusesOneEntry(_statusOf(e)) || states.length == 1) {
-        if (_refusesOneEntry(_statusOf(e))) _refusedTimeColumns.add(_timeColumnKey(states.single));
-        ErrorReporter.log('Could not load the time of the last messages', e, s);
-        return null;
+    void logUnless(_ReadFailure failure, String message, Object e, StackTrace s) {
+      if (failure != _ReadFailure.offline && failure != _ReadFailure.noData) {
+        ErrorReporter.log(message, e, s);
       }
     }
-    final times = List<DateTime?>.filled(states.length, null);
+
     final limiter = Semaphore(4);
-    await Future.wait([
-      for (var i = 0; i < states.length; i++)
-        limiter.withResource(() async {
+    Future<void> alone(int i) => limiter.withResource(() async {
+          _ColumnRead read;
           try {
-            times[i] = (await query([states[i]])).single;
+            read = (await query([columns[i]])).single;
           } catch (e, s) {
-            if (_refusesOneEntry(_statusOf(e))) {
-              _refusedTimeColumns.add(_timeColumnKey(states[i]));
-            } else {
-              ErrorReporter.log('Could not load the time of a last message', e, s);
+            final failure = _failureOf(e);
+            if (failure == _ReadFailure.noData && rememberUnder == AccountEpoch.current) {
+              _columnsAskedAlone.add(keys[i]);
             }
+            logUnless(failure, 'Could not load a last value', e, s);
+            read = (row: null, failure: failure);
           }
-        }),
-    ]);
-    return times;
+          onReads({i: read});
+        });
+
+    final together = <int>[], single = <int>[];
+    for (var i = 0; i < columns.length; i++) {
+      (_columnsAskedAlone.contains(keys[i]) ? single : together).add(i);
+    }
+    Future<void> combined() async {
+      if (together.isEmpty) return;
+      if (together.length == 1) return alone(together.single);
+      try {
+        final reads = await query([for (final i in together) columns[i]]);
+        onReads({for (var n = 0; n < together.length; n++) together[n]: reads[n]});
+        return;
+      } catch (e, s) {
+        if (!_refusesOneEntry(_statusOf(e))) {
+          final failure = _failureOf(e);
+          logUnless(failure, 'Could not load the last values', e, s);
+          onReads({for (final i in together) i: (row: null, failure: failure)});
+          return;
+        }
+      }
+      await Future.wait([for (final i in together) alone(i)]);
+    }
+
+    await Future.wait([combined(), for (final i in single) alone(i)]);
   }
 
   /// Signals only the affected devices/groups (not the whole AppState) so their
@@ -1093,6 +1295,7 @@ mixin DeviceMixin on ChangeNotifier {
   void clearDeviceData() {
     _devicesGeneration++;
     _inactiveIndexEpoch++;
+    _columnsAskedAlone.clear();
     _inactiveDeviceIds.clear();
     _indexedDeviceTypes.clear();
     _deviceIndexComplete = false;
@@ -1115,3 +1318,22 @@ mixin DeviceMixin on ChangeNotifier {
     _deviceGroupsLoadedOnce = false;
   }
 }
+
+/// Why last-values gave no value for a column.
+enum _ReadFailure {
+  /// The column alone was answered 400 or 404: no stored data for it.
+  noData,
+
+  /// Answered 403.
+  refused,
+
+  /// Refused by the availability interceptor before it was sent.
+  offline,
+
+  /// Anything else: another status, a timeout, a malformed answer.
+  other,
+}
+
+/// What last-values gave for one column: [row] (null when it has no row)
+/// unless [failure] says why there is none.
+typedef _ColumnRead = ({({DateTime? time, dynamic value})? row, _ReadFailure? failure});

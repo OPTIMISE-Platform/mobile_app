@@ -20,6 +20,7 @@ import 'package:logger/logger.dart';
 import 'package:mobile_app/models/mgw.dart';
 import 'package:mobile_app/models/mgw_deployment.dart';
 import 'package:mobile_app/services/mgw/api.dart';
+import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/shared/isar.dart';
 
 const LOG_PREFIX = "MGW-CORE-MANAGER-SERVICE";
@@ -65,6 +66,7 @@ class MgwCoreService {
   /// Endpoints of [moduleID] on this gateway: the cached ones if Isar holds
   /// any for its pairing, else asked for and cached.
   Future<List<Endpoint>> cachedEndpointsOfModule(String moduleID) async {
+    final epoch = AccountEpoch.current;
     if (_caches) {
       final cached = await isar!.endpoints
           .where()
@@ -77,7 +79,8 @@ class MgwCoreService {
       for (final endpoint in endpoints) {
         endpoint.cacheFor(pairingId);
       }
-      await isar!.writeTxn(() => isar!.endpoints.putAll(endpoints));
+      await AccountDb.writeIfCurrent(
+          epoch, (db) => db.endpoints.putAll(endpoints));
     }
     return endpoints;
   }
@@ -85,9 +88,11 @@ class MgwCoreService {
   /// Drops this gateway's cached endpoints of [moduleID], and no others.
   Future<void> dropCachedEndpoints(String moduleID) async {
     if (!_caches) return;
-    await isar!.writeTxn(() => isar!.endpoints
-        .where()
-        .pairingIdModuleNameEqualTo(pairingId, moduleID)
-        .deleteAll());
+    await AccountDb.writeIfCurrent(
+        AccountEpoch.current,
+        (db) => db.endpoints
+            .where()
+            .pairingIdModuleNameEqualTo(pairingId, moduleID)
+            .deleteAll());
   }
 }

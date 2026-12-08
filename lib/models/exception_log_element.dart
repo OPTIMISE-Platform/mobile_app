@@ -92,13 +92,15 @@ class ExceptionLogElement {
 
   Future<void> _persistAsync(Isar db) async {
     try {
-      await db.writeTxn(() async {
+      // Refused once the database is closing, as after an account switch.
+      final written = await AccountDb.writeTo(db, () async {
         await db.exceptionLogElements.put(this);
         await db.exceptionLogElements
             .where()
             .logTimeLessThan(logTime.subtract(_keep))
             .deleteAll();
       });
+      if (!written) _logger.w("Dropped a log entry, its database closed: $message");
     } catch (e) {
       // Not reported through ErrorReporter: that logs an ExceptionLogElement
       // and would come straight back here. The console is the one place left

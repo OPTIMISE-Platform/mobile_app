@@ -22,14 +22,18 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
+import 'package:isar_community/isar.dart';
 import 'package:logger/logger.dart';
 import 'package:mobile_app/shared/account_epoch.dart';
 import 'package:mobile_app/shared/secure_storage.dart';
 import 'package:mobile_app/app_state.dart';
+import 'package:mobile_app/config/platforms.dart';
+import 'package:mobile_app/exceptions/account_changed_exception.dart';
 import 'package:mobile_app/exceptions/auth_exception.dart';
+import 'package:mobile_app/services/account_permissions.dart';
+import 'package:mobile_app/services/account_registry.dart';
 import 'package:mobile_app/services/api_available.dart';
 import 'package:mobile_app/services/favorites_migration.dart';
 import 'package:mobile_app/services/fcm_token.dart';
@@ -41,9 +45,14 @@ import 'package:oauth2/oauth2.dart' as oauth2;
 import 'package:mobile_app/services/cache_helper.dart';
 import 'package:mobile_app/live/client_certificate.dart';
 import 'package:mobile_app/live/live_values.dart';
+import 'package:mobile_app/shared/isar.dart';
+import 'package:mobile_app/shared/token_guard.dart';
 
-/// Signs in with the password grant and keeps the session until Keycloak
-/// refuses its refresh token with `invalid_grant`.
+/// Signs in with the password grant and keeps the sessions of up to
+/// [maxSignedInAccounts] accounts, each on the slot of its account, until
+/// Keycloak refuses its refresh token with `invalid_grant`. One of them is in
+/// use at a time; the others are neither read nor refreshed until a switch
+/// makes them the one in use.
 class Auth extends ChangeNotifier with WidgetsBindingObserver {
   static final _instance = Auth._internal();
 
@@ -106,8 +115,15 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   @visibleForTesting
   static http.Client Function() httpClient = http.Client.new;
 
+  /// How many accounts can be signed in at once.
+  static const maxSignedInAccounts = 5;
+
   /// The toast text of a login Keycloak refused for its credentials.
   static const invalidCredentials = "Invalid user credentials";
+
+  /// The message of a login past [maxSignedInAccounts].
+  static const tooManyAccounts =
+      "At most $maxSignedInAccounts accounts can be signed in at once";
 
   /// The messages a sign-in with a code ends with.
   static const codeLoginDeclined = "Sign-in was declined";
@@ -133,7 +149,6 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
     aOptions: secureStorageAndroidOptions,
   );
-  static const _credentialsKey = 'auth_credentials';
 
   /// Set once the identity of the openidconnect package is moved or known to
   /// be absent; it is never read again after.
@@ -142,9 +157,17 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   /// No longer written, and deleted with the previous identity.
   static const encKeyName = 'openid_encryption_key';
 
-  /// The storage keys of the credentials and of the migration mark.
+  /// The storage keys of the credentials of the legacy slot and of the
+  /// migration mark.
   @visibleForTesting
-  static const storageKeys = (credentials: _credentialsKey, legacyMigrated: _legacyMigratedKey);
+  static final storageKeys = (
+    credentials: AccountSlots.credentialsKey(AccountSlots.legacy),
+    legacyMigrated: _legacyMigratedKey
+  );
+
+  /// The secure-storage entry of the credentials of [slot].
+  static String credentialsKeyOf(String slot) =>
+      AccountSlots.credentialsKey(slot);
 
   /// The openidconnect package's storage, read directly: its own
   /// OpenIdIdentity.load clears the identity on any read error.
@@ -161,12 +184,40 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
 
   static const _scopes = ['offline_access', 'openid', 'profile', 'email'];
 
-  static String get _clientId =>
-      dotenv.env['KEYCLOAK_CLIENTID'] ?? 'optimise_mobile_app';
+  /// The platform chosen on the login screen, which a login takes unless it
+  /// names another. Without a choice that of the account in use, as for
+  /// credentials stored before the platform choice existed.
+  static PlatformConfig get platform {
+    try {
+      return Settings.getLoginPlatform() ?? PlatformConfig.optimise;
+    } catch (_) {
+      return PlatformConfig.optimise;
+    }
+  }
+
+  /// The platform of the session in use, or of the next login while none is
+  /// signed in: the one the app's requests, the outage marks and the online
+  /// check are about.
+  static PlatformConfig get sessionPlatform {
+    final auth = _instance;
+    final session = auth._active;
+    if (session != null && (auth.loggedIn || auth.presumed)) {
+      return auth._platformOf(session);
+    }
+    return platform;
+  }
 
   static final _logger = Logger(
     printer: SimplePrinter(),
   );
+
+  // Lock order for every path here: the lock of ClientCertificates, then the
+  // end of init (_initDone, which getHeaders waits for while presumed), _m,
+  // _accountMutex, _loadMutex, _storeMutex. A holder never waits for an
+  // earlier one, nor for a cleanup or wipe step that takes one, so init waits
+  // for the rows of a wipe but not for its certificates.
+
+  /// Serializes the refreshes of the session in use.
   final _m = Mutex();
 
   /// Serializes the reads of the stored credentials, and the migration.
@@ -175,66 +226,172 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   /// Orders the writes of the credentials against their deletion.
   final _storeMutex = Mutex();
 
-  /// Serializes [_rememberAccount]: two switches at once would each wipe.
+  /// Serializes the changes of the account in use: switches, the sign-ins
+  /// that record or add an account, and logouts.
   final _accountMutex = Mutex();
 
   static DateTime? _lastOnlineCheck;
+  static String? _checkedPlatform;
   static const Duration _checkCacheDuration = Duration(seconds: 30);
   static bool _checkCache = false;
 
-  oauth2.Credentials? _credentials;
+  /// The sessions by slot, created when first asked for.
+  final _sessions = <String, _Session>{};
 
+  /// Set in the engine of the Android device controls: the account the app
+  /// signalled, which its stale copy of the settings may not name. That
+  /// engine writes no settings or marks, and of the secure storage only the
+  /// refreshed credentials of this account.
+  SlotSignal? _followed;
+
+  /// Sign-ins running, which [loggingIn] reports besides [_m].
+  int _logins = 0;
+
+  /// Sign-ins with a code that start their session; see [codeSessionStarting].
+  int _codeStarts = 0;
+
+  final _sessionEnds = StreamController<SessionEnd>.broadcast();
+
+  /// The fallback after a refused refresh while it is open.
+  _Fallback? _fallback;
+
+  /// The fallbacks begun so far, chained.
+  Future<void> _fallbacks = Future.value();
+
+  /// Shows [fallingBack] as set, for widget tests.
+  @visibleForTesting
+  bool fallingBackForTest = false;
+
+  /// Whether Keycloak ended the session in use and another signed-in account
+  /// is about to take over: nothing of the ended one is to be shown or
+  /// loaded. At most [loginTimeout]; listeners are told when it ends.
+  bool get fallingBack => fallingBackForTest || _fallbackOpen(_fallback);
+
+  /// Fires when Keycloak ended the session in use, once another signed-in
+  /// account is in use or the login screen shows. Not in the controls engine.
+  Stream<SessionEnd> get sessionEnds => _sessionEnds.stream;
+
+  /// Whether the session in use is signed in.
   bool loggedIn = false;
-
-  /// Whether the storage answered a read of the credentials. A read that
-  /// failed, as on an iPhone before its first unlock, leaves it false and
-  /// deletes nothing, so the next call reads again.
-  bool _loaded = false;
-
-  /// Whether the last read of the credentials failed; only then does a call
-  /// without a session read again.
-  bool _readFailed = false;
-
-  /// Set by every logout, cleared by a completed login with credentials.
-  /// While set, the storage is not read: a deletion that failed would sign
-  /// the logged-out account back in. [Settings.getSignedOut] does the same
-  /// across starts.
-  bool _signedOut = false;
-
-  /// Advanced by every login and logout. An operation that ends late compares
-  /// it to tell whether the session it ran for still exists.
-  int _sessionChanges = 0;
 
   /// Discovery results by discovery URL.
   final _discoveries = <String, _Discovery>{};
-  _RunningDiscovery? _runningDiscovery;
-  Duration? _discoveryFailedAt;
+  final _runningDiscoveries = <String, _RunningDiscovery>{};
+  final _discoveryFailedAt = <String, Duration>{};
 
   /// The cleanup of the last logout while it runs; a login waits for it.
   Future<void>? _cleaning;
 
-  /// The retry of a pending account wipe while it runs.
+  /// The retry of a pending account wipe while it runs, and its part up to
+  /// the rows, which is all a start waits for.
   Future<void>? _wipeRetry;
+  Future<void>? _wipeRows;
 
-  /// The refresh request still running, also after its caller gave up on it.
-  /// A refresh of the same credentials waits on it instead of sending their
-  /// refresh token a second time, unless it is older than [loginTimeout].
-  _Refresh? _refreshing;
+  /// The deletions of the data of accounts that logged out, chained.
+  Future<void> _deletions = Future.value();
+
+  /// The FCM token deregistrations of the sessions left by a switch.
+  Future<void> _fcmDeregistrations = Future.value();
 
   /// The sign-in with a code while it runs; one at a time.
   _CodeLogin? _codeLogin;
 
   bool _observingLifecycle = false;
 
-  /// From the current settings: the auth server can be changed at runtime.
-  String get discoveryUrl =>
-      "${Settings.getKeycloakUrl() ?? 'https://localhost'}/auth/realms/${dotenv.env['KEYCLOAK_REALM'] ?? 'master'}/.well-known/openid-configuration";
+  /// The session of the account in use: of the slot [Settings] names, so it
+  /// changes with the account key in the same write. Null without one.
+  _Session? get _active {
+    final slot = _followed?.slot ?? _slotInUse();
+    return slot == null ? null : _sessionOf(slot);
+  }
+
+  static String? _slotInUse() {
+    try {
+      return Settings.activeSlot();
+    } catch (_) {
+      return AccountSlots.legacy;
+    }
+  }
+
+  _Session _sessionOf(String slot) =>
+      _sessions.putIfAbsent(slot, () => _Session(slot));
+
+  /// The account key whose registry entry holds [session]'s slot; in the
+  /// controls engine the one signalled for it.
+  String? _keyOf(_Session session) {
+    final followed = _followed;
+    if (followed != null && followed.slot == session.slot) {
+      return followed.account;
+    }
+    return AccountRegistry.keyOfSlot(session.slot);
+  }
+
+  /// From the registry entry of [session]'s slot, in the controls engine from
+  /// the signal; without one from the host its credentials were issued by,
+  /// else the login platform.
+  PlatformConfig _platformOf(_Session session) {
+    final followed = _followed;
+    if (followed != null && followed.slot == session.slot) {
+      final signalled = followed.platform;
+      if (signalled != null) return signalled;
+    }
+    final key = _keyOf(session);
+    if (key != null) {
+      return AccountRegistry.entries[key]?.platform ??
+          PlatformConfig.ofAccountKey(key);
+    }
+    return _platformOfCredentials(session.credentials) ?? platform;
+  }
+
+  static PlatformConfig? _platformOfCredentials(oauth2.Credentials? credentials) {
+    final host = credentials?.tokenEndpoint?.host.toLowerCase();
+    if (host == null) return null;
+    for (final candidate in PlatformConfig.all) {
+      String? url;
+      try {
+        url = Settings.getKeycloakUrl(candidate);
+      } catch (_) {
+        url = candidate.keycloakUrl;
+      }
+      if (Uri.tryParse(url ?? '')?.host.toLowerCase() == host) return candidate;
+    }
+    return null;
+  }
+
+  static bool _isSessionPlatform(PlatformConfig platform) =>
+      platform.id == sessionPlatform.id;
+
+  /// The discovery URL of the platform in use, from the current settings: the
+  /// auth server can be changed at runtime.
+  String get discoveryUrl => _discoveryUrlOf(sessionPlatform);
+
+  static String _discoveryUrlOf(PlatformConfig platform) =>
+      "${Settings.getKeycloakUrl(platform) ?? 'https://localhost'}/auth/realms/${platform.realm}/.well-known/openid-configuration";
+
+  /// Stores [platform] for the next login and forgets what was discovered of
+  /// the previous auth server. Only while signed out: a session stays with the
+  /// platform that issued it. The settings read the new values at once.
+  Future<void> selectPlatform(PlatformConfig platform) {
+    if (loggedIn) {
+      throw StateError("The platform can only be changed while signed out");
+    }
+    final before = sessionPlatform;
+    final stored = Settings.setLoginPlatform(platform);
+    if (before.id != platform.id) ApiAvailableService().platformChanged();
+    _discoveries.clear();
+    _runningDiscoveries.clear();
+    _discoveryFailedAt.clear();
+    _lastOnlineCheck = null;
+    _checkCache = false;
+    notifyListeners();
+    return stored;
+  }
 
   void _onReachabilityChanged() {
     if (!ApiAvailableService.isPlatformUnreachable) {
       // Discover and check again right away rather than sending a stored
       // token that may have expired meanwhile.
-      _discoveryFailedAt = null;
+      _discoveryFailedAt.clear();
       _lastOnlineCheck = null;
     }
     notifyListeners();
@@ -244,8 +401,8 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // A start in the background on a locked iPhone may not have read the
     // credentials yet.
-    if (state == AppLifecycleState.resumed && _readFailed) {
-      unawaited(_ensureLoaded());
+    if (state == AppLifecycleState.resumed && (_active?.readFailed ?? false)) {
+      unawaited(_loadActive());
     }
   }
 
@@ -272,64 +429,175 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  /// Reads the stored credentials; no request to the auth server. Ends
-  /// [presumed] also when the read throws, as [getHeaders] waits for it.
+  /// Reads the stored credentials of the account in use; no request to the
+  /// auth server. An account in use that logged out or was signed out while
+  /// others are signed in gives way to the most recently used of those
+  /// first. Ends [presumed] also when the read throws, as [getHeaders] waits
+  /// for it. Then deletes the data of accounts whose logout could not finish
+  /// it.
   Future<void> init() async {
     if (!_observingLifecycle) {
       _observingLifecycle = true;
       WidgetsBinding.instance.addObserver(this);
     }
     try {
-      await _ensureLoaded();
+      // Not in the controls engine, whose settings may be stale.
+      if (_followed == null) await _leaveSignedOutAccount();
+      await _loadActive();
     } finally {
       presumed = false;
       isInitialized = true;
       if (!_initDone.isCompleted) _initDone.complete();
       notifyListeners();
     }
+    if (_followed == null) unawaited(_deletePendingSlots());
   }
 
-  Future<void> _ensureLoaded() async {
-    if (_loaded || _signedOut || _credentials != null) return;
+  /// For the engine of the Android device controls: makes the account of
+  /// [signal], the one the app uses, the one in use here, whatever that
+  /// engine's stale copy of the settings names, with the platform and servers
+  /// the signal names, and reads its credentials. A signal is taken as signed
+  /// in; nothing is written but the credentials a refresh returns.
+  Future<void> follow(SlotSignal signal) async {
+    final previous = _followed;
+    _followed = signal;
+    Settings.followSignal(signal);
+    final session = _sessionOf(signal.slot);
+    if (previous?.slot != signal.slot || previous?.account != signal.account) {
+      loggedIn = false;
+    }
+    if (signal.account == null || signal.platform == null) {
+      loggedIn = false;
+      return;
+    }
+    // Read again when this engine ended it or found nothing: the app may have
+    // stored new credentials since.
+    if (session.credentials == null) {
+      session.loaded = false;
+      session.signedOut = false;
+    }
+    await _ensureLoaded(session);
+    if (identical(session, _active)) loggedIn = session.credentials != null;
+  }
+
+  /// Reads the stored credentials of [of], by default of the session in use.
+  /// Records nothing and signs nothing in; see [_loadActive].
+  Future<void> _ensureLoaded([_Session? of]) async {
+    final session = of ?? _active;
+    if (session == null || _settled(session)) return;
     await _loadMutex.protect(() async {
-      if (_loaded || _signedOut || _credentials != null) return;
-      final sessions = _sessionChanges;
-      final credentials = await _readCredentials(sessions);
-      _readFailed = !_loaded;
-      if (credentials == null || _sessionChanges != sessions) return;
-      _credentials = credentials;
-      await _rememberAccount(_subjectOf(credentials));
-      if (_sessionChanges != sessions) return;
-      loggedIn = true;
-      // The session is there; a sign-in with a code would only be dropped.
-      cancelCodeLogin();
-      notifyListeners();
+      if (_settled(session)) return;
+      final changes = session.changes;
+      final credentials = await _readCredentials(session, changes);
+      session.readFailed = !session.loaded;
+      if (credentials == null || session.changes != changes) return;
+      session.credentials = credentials;
     });
   }
 
-  /// The stored credentials, or the openidconnect package's identity moved
-  /// over when there are none. Sets [_loaded] once the storage answered.
-  Future<oauth2.Credentials?> _readCredentials(int sessions) async {
-    if (_signedOutMarked()) {
+  /// Reads the credentials of the session in use and, once read, records its
+  /// account and signs it in. The record takes [_accountMutex] only after
+  /// [_loadMutex] is released. [awaitWipe] false does not wait for the rows
+  /// of a slot that changes hands to be wiped, for a caller the wipe may
+  /// wait on.
+  Future<void> _loadActive({bool awaitWipe = true}) async {
+    final session = _active;
+    if (session == null) return;
+    await _ensureLoaded(session);
+    final credentials = session.credentials;
+    if (credentials == null || loggedIn) return;
+    final changes = session.changes;
+    final rekeyed = await _rememberAccount(session, _subjectOf(credentials),
+        username: _usernameOf(credentials));
+    if (rekeyed && awaitWipe) await _wipeRows;
+    if (session.changes != changes ||
+        !identical(session, _active) ||
+        session.credentials == null ||
+        loggedIn) {
+      return;
+    }
+    loggedIn = true;
+    // The session is there; a sign-in with a code would only be dropped.
+    cancelCodeLogin();
+    notifyListeners();
+  }
+
+  /// At the start: when the account in use is marked signed out, as after a
+  /// logout or a refused refresh that the app did not outlive, the most
+  /// recently used signed-in account takes over; none left completes the
+  /// logout. The account of an unfinished logout is forgotten.
+  Future<void> _leaveSignedOutAccount() async {
+    final String key;
+    final bool loggingOut;
+    try {
+      final account = Settings.getAccount();
+      if (account == null) return;
+      final entry = AccountRegistry.entryOf(account);
+      if (entry == null) {
+        // A logout drops the entry before its fallback; the key stays in use
+        // until that commits.
+        if (!Settings.getSlotsToDelete().containsValue(account)) return;
+        loggingOut = true;
+      } else {
+        if (!_signedOutMarked(entry.slot)) return;
+        loggingOut = Settings.getSlotsToDelete().containsKey(entry.slot);
+      }
+      key = account;
+    } catch (_) {
+      return;
+    }
+    await _accountMutex.protect(() async {
+      if (Settings.getAccount() != key) return;
+      // Without a refresh: the start does not wait for the auth server.
+      if (await _fallBackLocked(key, refreshFirst: false) != null) {
+        if (loggingOut) {
+          await _loggedAsync(
+              "Could not forget the account", () => Settings.forgetAccount(key));
+        }
+        return;
+      }
+      if (!loggingOut) return;
+      // The logout of the last account, cut short: none is in use.
+      AccountEpoch.advance();
+      final forgotten = Settings.forgetAccount(key);
+      final signalled = AccountDb.deactivate();
+      loggedIn = false;
+      await _loggedAsync("Could not forget the account", () => forgotten);
+      await signalled;
+    });
+  }
+
+  static bool _settled(_Session session) =>
+      session.loaded || session.signedOut || session.credentials != null;
+
+  /// The stored credentials of [session]'s slot, or for the legacy slot the
+  /// openidconnect package's identity moved over when there are none. Sets
+  /// [_Session.loaded] once the storage answered.
+  Future<oauth2.Credentials?> _readCredentials(_Session session, int changes) async {
+    final slot = session.slot;
+    // The controls engine takes the signal as signed in: its marks are stale.
+    final following = _followed != null;
+    if (!following && _signedOutMarked(slot)) {
       // Neither stored nor previous credentials sign in after a logout whose
       // deletion failed or did not take; it is tried again instead.
-      _loaded = true;
-      unawaited(_deleteStored(sessions));
+      session.loaded = true;
+      unawaited(_deleteStored(session, changes));
       return null;
     }
+    final legacy = slot == AccountSlots.legacy;
     String? stored;
     String? migrated;
     try {
       stored = await _storage
-          .read(key: _credentialsKey)
+          .read(key: credentialsKeyOf(slot))
           .timeout(storageReadTimeout);
-      if (stored == null && _credentialsMarked()) {
+      if (stored == null && !following && _credentialsMarked(slot)) {
         // The iOS Keychain answers nothing instead of failing before the
         // first unlock; read as a failed read.
         _logger.w("Stored credentials not readable yet");
         return null;
       }
-      if (stored == null) {
+      if (stored == null && legacy && !following) {
         migrated = await _storage
             .read(key: _legacyMigratedKey)
             .timeout(storageReadTimeout);
@@ -338,17 +606,19 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
       _logger.w("Could not read the stored credentials: ${e.runtimeType}");
       return null;
     }
-    _loaded = stored != null || migrated != null;
+    session.loaded = stored != null || migrated != null || !legacy;
     if (stored != null) {
-      if (!_credentialsMarked()) {
+      if (!following && !_credentialsMarked(slot)) {
         unawaited(_storeMutex.protect(() async {
-          if (_sessionChanges == sessions) await _markStored(true);
+          if (session.changes == changes) await _markStored(slot, true);
         }));
       }
       return _parse(stored);
     }
-    if (migrated != null) return null;
-    return _migrateLegacy(sessions);
+    // Only the legacy slot can have an identity from before, and only the
+    // app moves it.
+    if (following || migrated != null || !legacy) return null;
+    return _migrateLegacy(session, changes);
   }
 
   static oauth2.Credentials? _parse(String json) {
@@ -361,7 +631,7 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<oauth2.Credentials?> _migrateLegacy(int sessions) async {
+  Future<oauth2.Credentials?> _migrateLegacy(_Session session, int changes) async {
     final values = <String, String?>{};
     try {
       await _legacyStorage.invokeMethod<void>('initialize');
@@ -374,7 +644,7 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
       _logger.w("Could not read the previous identity: ${e.runtimeType}");
       return null;
     }
-    _loaded = true;
+    session.loaded = true;
     final accessToken = values['ACCESS_TOKEN'];
     final idToken = values['ID_TOKEN'];
     if (accessToken == null || idToken == null) {
@@ -387,13 +657,16 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
       accessToken,
       refreshToken: values['REFRESH_TOKEN'],
       idToken: idToken,
-      tokenEndpoint: _discoveries[discoveryUrl]?.tokenEndpoint,
+      tokenEndpoint:
+          _discoveries[_discoveryUrlOf(_platformOf(session))]?.tokenEndpoint,
       expiration: DateTime.fromMillisecondsSinceEpoch(
           int.tryParse(values['EXPIRES_ON'] ?? '') ?? 0),
     );
     // The previous values go only once the new ones are stored; until then
     // the next start moves them again.
-    if (await _store(credentials, sessions)) unawaited(_retireLegacy());
+    if (await _store(session, credentials, changes)) {
+      unawaited(_retireLegacy());
+    }
     return credentials;
   }
 
@@ -422,122 +695,156 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Stores [credentials] unless the session changed since [sessions].
-  Future<bool> _store(oauth2.Credentials credentials, int sessions) =>
+  /// Stores [credentials] in [session]'s slot unless the session changed
+  /// since [changes]. In the controls engine only while the app still
+  /// signals that slot and account, and without the marks, which are the
+  /// app's.
+  Future<bool> _store(
+          _Session session, oauth2.Credentials credentials, int changes) =>
       _storeMutex.protect(() async {
-        if (_sessionChanges != sessions) return false;
+        if (session.changes != changes) return false;
+        final followed = _followed;
+        if (followed != null && !await _stillSignalled(session, followed)) {
+          return false;
+        }
         try {
-          await _storage.write(key: _credentialsKey, value: credentials.toJson());
+          await _storage.write(
+              key: credentialsKeyOf(session.slot), value: credentials.toJson());
         } catch (e) {
           _logger.w("Could not store the credentials: ${e.runtimeType}");
           return false;
         }
-        await _markStored(true);
+        await _markStored(session.slot, true);
         return true;
       });
 
-  /// Deletes the stored and the previous credentials, unless the session
-  /// changed since [sessions] when given.
-  Future<void> _deleteStored([int? sessions]) async {
+  /// Whether the app still signals [followed] for [session]: after a switch
+  /// or logout it may have deleted that slot's credentials, which a write
+  /// here would bring back.
+  static Future<bool> _stillSignalled(
+      _Session session, SlotSignal followed) async {
+    try {
+      final now = await ActiveSlotSignal.readSignal();
+      return now != null &&
+          now.slot == session.slot &&
+          now.slot == followed.slot &&
+          now.account == followed.account;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Deletes the stored credentials of [session]'s slot, and for the legacy
+  /// slot the previous ones, unless the session changed since [changes] when
+  /// given. Returns whether the stored ones were deleted.
+  Future<bool> _deleteStored(_Session session, [int? changes]) async {
+    // The controls engine never deletes what the app stored.
+    if (_followed != null) return false;
     var deleting = true;
+    var deleted = false;
     await _storeMutex.protect(() async {
-      if (sessions != null && _sessionChanges != sessions) {
+      if (changes != null && session.changes != changes) {
         deleting = false;
         return;
       }
       try {
-        await _storage.delete(key: _credentialsKey);
+        await _storage.delete(key: credentialsKeyOf(session.slot));
       } catch (e) {
         _logger.w("Could not delete the stored credentials: ${e.runtimeType}");
         return;
       }
-      await _markStored(false);
+      deleted = true;
+      await _markStored(session.slot, false);
     });
-    if (deleting) await _retireLegacy();
+    if (deleting && session.slot == AccountSlots.legacy) await _retireLegacy();
+    return deleted;
   }
 
-  /// Whether credentials were stored and not deleted since, as recorded in
-  /// [Settings]; false when that cannot be read.
-  static bool _credentialsMarked() {
+  /// Whether credentials were stored in [slot] and not deleted since, as
+  /// recorded in [Settings]; false when that cannot be read.
+  static bool _credentialsMarked(String slot) {
     try {
-      return Settings.getCredentialsStored();
+      return Settings.getCredentialsStored(slot: slot);
     } catch (_) {
       return false;
     }
   }
 
-  /// [Settings.getSignedOut]; false when that cannot be read.
-  static bool _signedOutMarked() {
+  /// [Settings.getSignedOut] of [slot]; false when that cannot be read.
+  static bool _signedOutMarked(String slot) {
     try {
-      return Settings.getSignedOut();
+      return Settings.getSignedOut(slot: slot);
     } catch (_) {
       return false;
     }
   }
 
-  static Future<void> _markSignedOut(bool signedOut) async {
+  static Future<void> _markSignedOut(String slot, bool signedOut) async {
+    if (_instance._followed != null) return;
     try {
-      await Settings.setSignedOut(signedOut);
+      await Settings.setSignedOut(signedOut, slot: slot);
     } catch (e) {
       _logger.w("Could not record whether the account signed out: ${e.runtimeType}");
     }
   }
 
-  static Future<void> _markStored(bool stored) async {
+  static Future<void> _markStored(String slot, bool stored) async {
+    if (_instance._followed != null) return;
     try {
-      await Settings.setCredentialsStored(stored);
+      await Settings.setCredentialsStored(stored, slot: slot);
     } catch (e) {
       _logger.w("Could not record whether credentials are stored: ${e.runtimeType}");
     }
   }
 
-  /// The discovery document of the current URL, fetched at most once at a
-  /// time. [retryNow] false leaves it alone within [setupRetryInterval] of a
-  /// failed one. [bound] limits the wait, not the request.
-  Future<_Discovery?> _discover(
+  /// The discovery document of [platform], fetched at most once at a time
+  /// per URL. [retryNow] false leaves it alone within [setupRetryInterval] of
+  /// a failed one. [bound] limits the wait, not the request.
+  Future<_Discovery?> _discover(PlatformConfig platform,
       {required bool retryNow, required Duration bound}) async {
-    final url = discoveryUrl;
+    final url = _discoveryUrlOf(platform);
     final known = _discoveries[url];
     if (known != null) return known;
-    final failedAt = _discoveryFailedAt;
+    final failedAt = _discoveryFailedAt[url];
     if (!retryNow &&
         failedAt != null &&
         monotonicNow() - failedAt < setupRetryInterval) {
       return null;
     }
     final epoch = ApiAvailableService.reachabilityEpoch;
-    // A request can hang for good, so only a recent one for this URL is
-    // joined.
-    final running = _runningDiscovery;
+    // A request can hang for good, so only a recent one is joined.
+    final running = _runningDiscoveries[url];
     final discovery = running != null &&
-            running.url == url &&
             monotonicNow() - running.startedAt < loginTimeout
         ? running
         : _startDiscovery(url);
     try {
       final result = await discovery.result.timeout(bound);
-      _discoveryFailedAt = null;
+      _discoveryFailedAt.remove(url);
       // The auth server answered, so an outage mark may be stale; checked
       // before the session's first requests would be refused for it.
-      if (ApiAvailableService.isPlatformUnreachable) {
+      if (ApiAvailableService.isPlatformUnreachable &&
+          _isSessionPlatform(platform)) {
         await ApiAvailableService().recheckPlatform();
       }
       return result;
     } catch (e) {
       _logger.d("Discovery failed: ${_describe(e)}");
-      _discoveryFailedAt = monotonicNow();
-      _noteUnanswered(e, epoch);
+      _discoveryFailedAt[url] = monotonicNow();
+      _noteUnanswered(platform, e, epoch);
       return null;
     }
   }
 
   _RunningDiscovery _startDiscovery(String url) {
     final running = _RunningDiscovery(_fetchDiscovery(url), url, monotonicNow());
-    _runningDiscovery = running;
+    _runningDiscoveries[url] = running;
     unawaited(running.result
         .then<void>((d) => _discoveries[url] = d, onError: (Object _) {})
         .whenComplete(() {
-      if (identical(_runningDiscovery, running)) _runningDiscovery = null;
+      if (identical(_runningDiscoveries[url], running)) {
+        _runningDiscoveries.remove(url);
+      }
     }));
     return running;
   }
@@ -564,8 +871,10 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// A slow or failing auth server alone is no outage; a transport error is,
-  /// and a timeout or a broken connection once a probe fails as well.
-  static void _noteUnanswered(Object e, int epoch) {
+  /// and a timeout or a broken connection once a probe fails as well. Only
+  /// for the platform in use, which the outage marks are about.
+  static void _noteUnanswered(PlatformConfig platform, Object e, int epoch) {
+    if (!_isSessionPlatform(platform)) return;
     if (e is TimeoutException || e is HttpException) {
       unawaited(ApiAvailableService().confirmUnreachable(observedAt: epoch));
     } else if (e is IOException) {
@@ -581,11 +890,21 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
       ? "${e.runtimeType}(${e.error})"
       : "${e.runtimeType}";
 
-  /// Refreshes [from], bounded by [bound] or [tokenRefreshTimeout]. A refresh
-  /// that runs into the bound goes on; [_settleRefresh] takes its result.
-  Future<bool> _refreshBounded(oauth2.Credentials from, Duration? bound) async {
-    final refresh = _joinableRefresh(from) ?? await _startRefresh(from, bound);
-    if (refresh == null) return tokenValid;
+  /// Whether [session]'s token can be sent; for the one in use [tokenValid].
+  bool _valid(_Session session) {
+    if (identical(session, _active)) return tokenValid;
+    final credentials = session.credentials;
+    return credentials != null && !credentials.isExpired;
+  }
+
+  /// Refreshes [from] of [session], bounded by [bound] or
+  /// [tokenRefreshTimeout]. A refresh that runs into the bound goes on;
+  /// [_settleRefresh] takes its result.
+  Future<bool> _refreshBounded(
+      _Session session, oauth2.Credentials from, Duration? bound) async {
+    final refresh = _joinableRefresh(session, from) ??
+        await _startRefresh(session, from, bound);
+    if (refresh == null) return _valid(session);
     final limit = bound ?? tokenRefreshTimeout;
     var timedOut = false;
     await refresh.request
@@ -594,21 +913,27 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
       timedOut = true;
     });
     if (timedOut) {
-      unawaited(
-          ApiAvailableService().confirmUnreachable(observedAt: refresh.epoch));
+      if (_isSessionPlatform(_platformOf(session))) {
+        unawaited(ApiAvailableService()
+            .confirmUnreachable(observedAt: refresh.epoch));
+      }
       return false;
     }
     await refresh.settled;
-    return tokenValid;
+    return _valid(session);
   }
 
-  Future<_Refresh?> _startRefresh(oauth2.Credentials from, Duration? bound) async {
+  Future<_Refresh?> _startRefresh(
+      _Session session, oauth2.Credentials from, Duration? bound) async {
+    final platform = _platformOf(session);
     var request = from;
     if (from.tokenEndpoint == null) {
-      final discovery = await _discover(
+      final discovery = await _discover(platform,
           retryNow: bound != null, bound: bound ?? clientSetupTimeout);
-      if (discovery == null || !identical(_credentials, from)) return null;
-      final running = _joinableRefresh(from);
+      if (discovery == null || !identical(session.credentials, from)) {
+        return null;
+      }
+      final running = _joinableRefresh(session, from);
       if (running != null) return running;
       request = oauth2.Credentials(from.accessToken,
           refreshToken: from.refreshToken,
@@ -617,18 +942,18 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
           scopes: from.scopes,
           expiration: from.expiration);
     }
-    final refresh = _Refresh(from, _sessionChanges,
+    final refresh = _Refresh(session, from, session.changes,
         ApiAvailableService.reachabilityEpoch, monotonicNow(),
-        _requestRefresh(request));
-    _refreshing = refresh;
+        _requestRefresh(platform, request));
+    session.refreshing = refresh;
     refresh.settled = _settleRefresh(refresh);
     return refresh;
   }
 
   /// The running refresh of [from], unless it is older than [loginTimeout]:
   /// a request can hang for good, and then a new one goes out.
-  _Refresh? _joinableRefresh(oauth2.Credentials from) {
-    final running = _refreshing;
+  _Refresh? _joinableRefresh(_Session session, oauth2.Credentials from) {
+    final running = session.refreshing;
     return running != null &&
             identical(running.from, from) &&
             monotonicNow() - running.startedAt < loginTimeout
@@ -637,11 +962,15 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   static Future<oauth2.Credentials> _requestRefresh(
-      oauth2.Credentials credentials) async {
+      PlatformConfig platform, oauth2.Credentials credentials) async {
+    final endpoint = credentials.tokenEndpoint;
+    if (endpoint == null || !TokenGuard.allowsAuthCall(platform, endpoint)) {
+      throw const _ForeignEndpoint();
+    }
     final client = httpClient();
     try {
       return await credentials.refresh(
-          identifier: _clientId,
+          identifier: platform.clientId,
           newScopes: _scopes,
           basicAuth: false,
           httpClient: client);
@@ -650,12 +979,15 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Applies the outcome of [refresh] once it ends, also late, unless a login
-  /// or logout came between or another refresh replaced its credentials.
-  /// Only `invalid_grant` ends the session; any other failure keeps it. A
-  /// refresh replaced by a newer one of the same credentials neither
-  /// overrides a result of that one nor logs out while it runs.
+  /// Applies the outcome of [refresh] to its session once it ends, also late
+  /// and also after a switch made another session the one in use: a rotated
+  /// refresh token must not get lost. Dropped when a login or logout of that
+  /// session came between or another refresh replaced its credentials. Only
+  /// `invalid_grant` ends the session, and only that one; any other failure
+  /// keeps it. A refresh replaced by a newer one of the same credentials
+  /// neither overrides a result of that one nor logs out while it runs.
   Future<void> _settleRefresh(_Refresh refresh) async {
+    final session = refresh.session;
     oauth2.Credentials? refreshed;
     Object? error;
     try {
@@ -663,40 +995,66 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     } catch (e) {
       error = e;
     }
-    if (identical(_refreshing, refresh)) _refreshing = null;
-    if (_sessionChanges != refresh.sessions ||
-        !identical(_credentials, refresh.from)) {
+    if (identical(session.refreshing, refresh)) session.refreshing = null;
+    if (session.changes != refresh.sessions ||
+        !identical(session.credentials, refresh.from)) {
       _logger.d("Dropped a refresh that ended after its session");
       return;
     }
     if (refreshed != null) {
       // Kept also when its caller gave up: the server may have rotated the
       // refresh token, which leaves the previous one invalid.
-      _credentials = refreshed;
-      await _store(refreshed, refresh.sessions);
-      if (_sessionChanges != refresh.sessions) return;
+      session.credentials = refreshed;
+      await _store(session, refreshed, refresh.sessions);
+      if (session.changes != refresh.sessions) return;
       notifyListeners();
       // Not awaited, nor is the cleanup below: both take the lock of
-      // ClientCertificates, whose holder may be waiting on this refresh.
-      unawaited(_rememberAccountOf(refreshed, refresh.sessions));
+      // ClientCertificates, and the cleanup's fallback [_accountMutex], whose
+      // holders may be waiting on this refresh.
+      if (identical(session, _active)) {
+        unawaited(_rememberAccountOf(session, refreshed, refresh.sessions));
+      }
       return;
     }
     _logger.w("Token refresh failed: ${_describe(error!)}");
     if (error is oauth2.AuthorizationException && error.error == 'invalid_grant') {
       // A newer request sent the same refresh token; its outcome decides.
-      final newer = _refreshing;
+      final newer = session.refreshing;
       if (newer != null && identical(newer.from, refresh.from)) return;
-      unawaited(_cleanup());
+      if (identical(session, _active)) {
+        unawaited(_cleanup());
+      } else {
+        unawaited(_signOutInBackground(session));
+      }
     } else {
-      _noteUnanswered(error, refresh.epoch);
+      _noteUnanswered(_platformOf(session), error, refresh.epoch);
     }
   }
 
-  /// The password grant, bounded by [loginTimeout]. A grant that answers
-  /// after it starts no session.
-  Future<oauth2.Credentials> _grantBounded(
+  /// Ends [session], which is not the one in use, after Keycloak refused its
+  /// refresh: it stays known as signed out with its data, so it can sign in
+  /// again; the others go on.
+  Future<void> _signOutInBackground(_Session session) async {
+    _endSessionOf(session);
+    notifyListeners();
+    if (_followed != null) {
+      _forgetInEngine(session);
+      return;
+    }
+    await _markSignedOut(session.slot, true);
+    await _deleteStored(session);
+    final key = _keyOf(session);
+    if (key != null) {
+      await _loggedAsync("Could not delete the live client certificate",
+          () => ClientCertificates.forget(key));
+    }
+  }
+
+  /// The password grant on [platform], bounded by [loginTimeout]. A grant that
+  /// answers after it starts no session.
+  Future<oauth2.Credentials> _grantBounded(PlatformConfig platform,
       Uri tokenEndpoint, String user, String pw) async {
-    final pending = _requestGrant(tokenEndpoint, user, pw);
+    final pending = _requestGrant(platform, tokenEndpoint, user, pw);
     try {
       return await pending.timeout(loginTimeout);
     } on TimeoutException {
@@ -720,13 +1078,13 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  static Future<oauth2.Credentials> _requestGrant(
+  static Future<oauth2.Credentials> _requestGrant(PlatformConfig platform,
       Uri tokenEndpoint, String user, String pw) async {
     final client = httpClient();
     try {
       final granted = await oauth2.resourceOwnerPasswordGrant(
           tokenEndpoint, user, pw,
-          identifier: _clientId,
+          identifier: platform.clientId,
           scopes: _scopes,
           // A public client: client_id in the body, no secret. The default
           // basic auth would require one.
@@ -762,21 +1120,34 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     return sub == null || sub.isEmpty ? null : sub;
   }
 
-  // Written before loggedIn flips, because the tabs mount on that flag and read
-  // the per-account favorites right away. Never cleared on logout: the
-  // favorites are keyed by it and have to survive until that account returns.
+  // Records the account whose credentials [session], the one in use, holds,
+  // before loggedIn flips: the tabs mount on that flag and read the
+  // per-account favorites right away. True when the slot changed hands; its
+  // wipe is then [_wipeRetry].
   //
-  // This is also the one place that sees an account actually change, which is
-  // what the cache wipe below hangs on.
-  Future<void> _rememberAccount(String? sub) async {
-    if (sub == null) return;
-    var unchanged = false;
+  // Credentials on a slot that name another account than its entry are what
+  // a kill left behind in a version from before slots; the slot goes to that
+  // account and its data is wiped. A switch between signed-in accounts
+  // never comes here.
+  Future<bool> _rememberAccount(_Session session, String? sub,
+      {String? username}) async {
+    // The controls engine leaves the record to the app.
+    if (sub == null || _followed != null) return false;
+    var wipe = false;
+    var rekeyed = false;
     try {
       await _accountMutex.protect(() async {
+        if (!identical(session, _active)) return;
+        final account = _platformOf(session).accountKey(sub);
+        final holder = _keyOf(session);
         final previous = Settings.getAccount();
-        if (previous == null || previous == sub) {
-          await Settings.setAccount(sub);
-          unchanged = true;
+        if (holder == account ||
+            (holder == null && (previous == null || previous == account))) {
+          await Settings.setAccount(account,
+              username: username, slot: session.slot);
+          // The device controls take the account and platform from it.
+          if (previous != account) await ActiveSlotSignal.write(session.slot);
+          wipe = true;
           return;
         }
         // Under the outgoing account, which owns what these move; neither
@@ -791,129 +1162,215 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
         } catch (e, s) {
           ErrorReporter.log("Could not move the unkeyed settings", e, s);
         }
-        await CacheHelper.switchAccount(sub);
-        _logger.d("Account changed, dropped the previous account's cache");
+        await CacheHelper.switchAccount(account,
+            username: username, slot: session.slot, wipe: false);
+        await ActiveSlotSignal.write(session.slot);
+        wipe = true;
+        rekeyed = true;
+        _logger.d("Account changed, the previous account's cache is wiped");
       });
     } catch (e) {
       // Never let this escape: init() runs it on the path that decides whether
       // the app gets past the login spinner at all.
       _logger.w("Could not switch account cleanly: $e");
     }
-    // A switch whose wipe did not complete; the rows of this account it drops
-    // too are refilled by the next refresh. Not awaited: the wipe takes the
-    // lock of ClientCertificates, whose holder may be waiting on this sign-in.
-    if (unchanged) _wipeRetry = _retryPendingWipe();
+    // Also a wipe a switch did not complete; the rows of this account it
+    // drops too are refilled by the next refresh. Outside the lock and not
+    // awaited here: the wipe takes the lock of ClientCertificates, whose
+    // holder may be waiting on this sign-in.
+    if (wipe) _startWipeRetry();
+    return rekeyed;
   }
 
-  static Future<void> _retryPendingWipe() async {
+  void _startWipeRetry() {
+    final rows = Completer<void>();
+    _wipeRows = rows.future;
+    _wipeRetry = _retryPendingWipe(rows);
+  }
+
+  static Future<void> _retryPendingWipe(Completer<void> rows) async {
+    void rowsWiped() {
+      if (!rows.isCompleted) rows.complete();
+    }
+
     try {
-      await CacheHelper.retryPendingAccountWipe();
+      await CacheHelper.retryPendingAccountWipe(rowsWiped: rowsWiped);
     } catch (e, s) {
       ErrorReporter.log("Could not retry the account wipe", e, s);
+    } finally {
+      rowsWiped();
     }
   }
 
   /// [_rememberAccount] for refreshed credentials, unless the session
-  /// changed since [sessions].
-  Future<void> _rememberAccountOf(oauth2.Credentials credentials, int sessions) async {
-    if (_sessionChanges != sessions) return;
-    await _rememberAccount(_subjectOf(credentials));
+  /// changed since [changes].
+  Future<void> _rememberAccountOf(
+      _Session session, oauth2.Credentials credentials, int changes) async {
+    if (session.changes != changes) return;
+    await _rememberAccount(session, _subjectOf(credentials),
+        username: _usernameOf(credentials));
   }
 
-  Future<void> login(String user, String pw) async {
+  /// Signs in on [platform], by default the one chosen on the login screen.
+  /// While an account is signed in this adds one: that session stays in use
+  /// until the new tokens arrive, then the new account becomes the one in use
+  /// (an account already signed in gets the new credentials). Throws an
+  /// [AuthException] with [tooManyAccounts] past [maxSignedInAccounts].
+  ///
+  /// Signed out, the stored session of the account in use ends the login
+  /// when it is valid or can be refreshed, unless a switch came first: then
+  /// the user entered here is signed in. Discovery and grant hold no lock.
+  Future<void> login(String user, String pw, {PlatformConfig? platform}) async {
     cancelCodeLogin();
-    await _m.protect(() async {
-      // loggingIn (== mutex held) just became true; without this notify the
-      // login form stays frozen with no feedback until the grant completes.
-      notifyListeners();
-      await _ensureLoaded();
-      if (tokenValid) {
-        _logger.d("Old token still valid");
-        return;
+    final target = platform ?? Auth.platform;
+    final adding = loggedIn;
+    final epoch = AccountEpoch.current;
+    _logins++;
+    // loggingIn just became true; without this notify the login form stays
+    // frozen with no feedback until the grant completes.
+    notifyListeners();
+    try {
+      if (!adding) {
+        await _loadActive(awaitWipe: false);
+        if (epoch == AccountEpoch.current && tokenValid) {
+          _logger.d("Old token still valid");
+          return;
+        }
       }
       // Before the refresh, which then finds the token endpoint of
       // credentials moved without it: the login waits for it only once.
-      final discovery = await _discover(retryNow: true, bound: loginTimeout);
+      final discovery =
+          await _discover(target, retryNow: true, bound: loginTimeout);
       if (discovery == null) {
         throw AuthException("Can't login, are you online?");
       }
-      if (await __refresh(bound: loginTimeout)) {
+      if (!adding &&
+          epoch == AccountEpoch.current &&
+          await _m.protect(() => __refresh(bound: loginTimeout)) &&
+          epoch == AccountEpoch.current) {
         _logger.d("refreshed token");
         return;
       }
       final credentials =
-          await _grantBounded(discovery.tokenEndpoint, user, pw);
+          await _grantBounded(target, discovery.tokenEndpoint, user, pw);
       final sub = _subjectOf(credentials);
       if (sub == null) {
         _logger.w("Granted tokens name no account");
         throw AuthException("token null");
       }
-      await _startSession(credentials, sub);
-    });
+      await _startSession(target, credentials, sub);
+    } finally {
+      _logins--;
+      notifyListeners();
+    }
   }
 
-  /// Starts the session of [credentials] granted to [sub], for every kind of
-  /// login. The caller holds [_m].
-  Future<void> _startSession(oauth2.Credentials credentials, String sub) async {
+  /// Starts the session of [credentials] granted on [platform] to [sub], for
+  /// every kind of login: records the account on its slot, or a new one, and
+  /// stores the credentials there before it becomes the one in use.
+  Future<void> _startSession(
+      PlatformConfig platform, oauth2.Credentials credentials, String sub) async {
     // A cleanup still running, also of a refresh refused before, would clear
     // this session's state.
     await _awaitCleanup();
-    _logger.i('Logged in');
-    _signedOut = false;
-    _loaded = true;
-    _readFailed = false;
-    final sessions = ++_sessionChanges;
-    _credentials = credentials;
-    // Only once stored: until then the next start takes no credentials.
-    if (await _store(credentials, sessions) && _sessionChanges == sessions) {
-      await _markSignedOut(false);
-    }
-    unawaited(_retireLegacy());
-    await _rememberAccount(sub);
-    loggedIn = true;
-    notifyListeners();
+    final account = platform.accountKey(sub);
+    final username = _usernameOf(credentials);
+    await _accountMutex.protect(() async {
+      final signedIn = signedInAccounts();
+      if (!signedIn.contains(account) &&
+          signedIn.length >= maxSignedInAccounts) {
+        _logger.w("Login refused: $maxSignedInAccounts accounts signed in");
+        unawaited(_revoke(platform, credentials).then((_) {},
+            onError: (Object e) =>
+                _logger.d("Revocation failed: ${_describe(e)}")));
+        throw AuthException(tooManyAccounts);
+      }
+      _logger.i('Logged in');
+      // Before the record, which can leave no slot in use while the account
+      // key is not written yet, as at the first login.
+      final inUse = _active;
+      // Recorded before the credentials are stored, so none are stored that
+      // no entry names.
+      final slot = await Settings.registerAccount(account, username: username);
+      final session = _sessionOf(slot);
+      session.signedOut = false;
+      session.loaded = true;
+      session.readFailed = false;
+      session.refreshing = null;
+      final changes = ++session.changes;
+      session.credentials = credentials;
+      // Only once stored: until then the next start takes no credentials.
+      if (await _store(session, credentials, changes) &&
+          session.changes == changes) {
+        await _markSignedOut(slot, false);
+      }
+      unawaited(_retireLegacy());
+      if (identical(session, inUse)) {
+        final previous = Settings.getAccount();
+        await Settings.setAccount(account, username: username, slot: slot);
+        // The device controls take the account and platform from it.
+        if (previous != account) await ActiveSlotSignal.write(slot);
+        _startWipeRetry();
+        loggedIn = true;
+        notifyListeners();
+        return;
+      }
+      await _switchLocked(session, refreshFirst: false);
+    });
   }
 
-  /// Signs in with a code the user enters on another device (RFC 8628).
+  /// Signs in on [platform] with a code the user enters on another device
+  /// (RFC 8628), and adds the account as [login] does while one is signed in.
   /// [onCode] gets the code once the server issued it. True once signed in;
-  /// false when cancelled, replaced by another sign-in, or when a session
-  /// came first. Throws an [AuthException] with the message to show.
+  /// false when cancelled, replaced by another sign-in, or, when it started
+  /// signed out, when a session came first. Throws an [AuthException] with
+  /// the message to show.
   ///
-  /// The wait does not hold [_m]: [loggingIn] and [getHeaders] stay free.
-  Future<bool> loginWithCode(void Function(DeviceCode code) onCode) async {
+  /// Nothing of it holds [_m]: [getHeaders] stays free.
+  Future<bool> loginWithCode(void Function(DeviceCode code) onCode,
+      {PlatformConfig? platform}) async {
     _codeLogin?.cancel();
     final run = _CodeLogin();
     _codeLogin = run;
+    final target = platform ?? Auth.platform;
+    final adding = loggedIn;
+    final epoch = AccountEpoch.current;
     try {
-      final discovery = await _discover(retryNow: true, bound: loginTimeout);
+      final discovery =
+          await _discover(target, retryNow: true, bound: loginTimeout);
       if (run.cancelled) return false;
       if (discovery == null) throw AuthException(_offline);
       final endpoint = discovery.deviceAuthorizationEndpoint;
       if (endpoint == null) throw AuthException(codeLoginUnavailable);
-      final grant = await _requestDeviceCode(run, endpoint);
+      final grant = await _requestDeviceCode(run, endpoint, target);
       onCode(grant.code);
       final credentials =
-          await _pollDeviceCode(run, discovery.tokenEndpoint, grant);
+          await _pollDeviceCode(run, discovery.tokenEndpoint, grant, target);
+      if (run.cancelled) return false;
+      _logins++;
+      _codeStarts++;
+      // loggingIn is true: the spinner replaces Cancel, which could no longer
+      // stop this session.
+      notifyListeners();
       try {
-        return await _m.protect(() async {
-          if (run.cancelled) return false;
-          // loggingIn is true: the spinner replaces Cancel, which could no
-          // longer stop this session.
-          notifyListeners();
-          await _ensureLoaded();
-          if (tokenValid) {
+        // A switch since the start is no session that came first.
+        if (!adding) {
+          await _loadActive(awaitWipe: false);
+          if (epoch == AccountEpoch.current && tokenValid) {
             _logger.d("Dropped the tokens of a code: a session came first");
             return false;
           }
-          final sub = _subjectOf(credentials);
-          if (sub == null) {
-            _logger.w("Granted tokens name no account");
-            throw AuthException("token null");
-          }
-          await _startSession(credentials, sub);
-          return true;
-        });
+        }
+        final sub = _subjectOf(credentials);
+        if (sub == null) {
+          _logger.w("Granted tokens name no account");
+          throw AuthException("token null");
+        }
+        await _startSession(target, credentials, sub);
+        return true;
       } finally {
+        _logins--;
+        _codeStarts--;
         // loggingIn is false again.
         notifyListeners();
       }
@@ -931,10 +1388,12 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     _codeLogin = null;
   }
 
-  Future<_DeviceGrant> _requestDeviceCode(_CodeLogin run, Uri endpoint) async {
+  Future<_DeviceGrant> _requestDeviceCode(
+      _CodeLogin run, Uri endpoint, PlatformConfig platform) async {
     final sentAt = monotonicNow();
     final response = await _postBounded(run, endpoint,
-        {'client_id': _clientId, 'scope': _scopes.join(' ')}, loginTimeout);
+        {'client_id': platform.clientId, 'scope': _scopes.join(' ')},
+        loginTimeout);
     if (response == null) throw AuthException(_offline);
     if (response.statusCode != 200) {
       final error = _oauthErrorOf(response);
@@ -1017,8 +1476,8 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   /// Polls the token endpoint until the user confirmed or declined on the
   /// other device, or the code expired. Transport errors, timeouts and
   /// answers that are no OAuth error are retried at the interval.
-  Future<oauth2.Credentials> _pollDeviceCode(
-      _CodeLogin run, Uri tokenEndpoint, _DeviceGrant grant) async {
+  Future<oauth2.Credentials> _pollDeviceCode(_CodeLogin run,
+      Uri tokenEndpoint, _DeviceGrant grant, PlatformConfig platform) async {
     var interval = grant.interval;
     final expiresAt = grant.code._expiresAt;
     while (true) {
@@ -1035,7 +1494,7 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
           {
             'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
             'device_code': grant.deviceCode,
-            'client_id': _clientId,
+            'client_id': platform.clientId,
           },
           remaining < loginTimeout ? remaining : loginTimeout);
       if (response == null) continue;
@@ -1146,23 +1605,236 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
         expiration: expiration);
   }
 
-  Future<void> logout(BuildContext context) async {
-    await _ensureLoaded();
-    if (!loggedIn) return;
-    final credentials = _credentials;
-    if (credentials == null || ApiAvailableService.isPlatformUnreachable) {
-      // Without revoking: there is no readable token, or the revocation could
-      // only run into its bound. Not in local mode, which leaves the auth
-      // server reachable.
-      await _cleanup();
-    } else {
-      await _revokeAndLogOut(credentials);
+
+  /// The accounts this installation knows, most recently used first: the
+  /// signed-in ones and those whose session Keycloak ended, which can sign in
+  /// again with the platform and username shown.
+  List<AccountInfo> get accounts {
+    final inUse = Settings.getAccount();
+    final list = [
+      for (final MapEntry(:key, :value) in AccountRegistry.entries.entries)
+        AccountInfo(
+          key: key,
+          platform: value.platform ?? PlatformConfig.ofAccountKey(key),
+          username: value.username,
+          active: key == inUse,
+          signedIn: _signedIn(key, value.slot),
+          lastUsed: value.lastUsed,
+        ),
+    ];
+    list.sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
+    return list;
+  }
+
+  /// The keys of the accounts signed in on this installation.
+  Set<String> signedInAccounts() => {
+        for (final MapEntry(:key, :value) in AccountRegistry.entries.entries)
+          if (_signedIn(key, value.slot)) key,
+      };
+
+  /// Whether another account can be added; see [maxSignedInAccounts].
+  bool get canAddAccount => signedInAccounts().length < maxSignedInAccounts;
+
+  /// From the marks, which say so without reading the secure storage.
+  bool _signedIn(String key, String slot) {
+    final session = _sessions[slot];
+    if (session != null && session.signedOut) return false;
+    if (session?.credentials != null) return true;
+    return _credentialsMarked(slot) && !_signedOutMarked(slot);
+  }
+
+  /// Makes the signed-in account [key] the one in use, without credentials
+  /// and, while its token is valid or the auth server cannot be reached,
+  /// without a request. An expired token is refreshed first: when Keycloak
+  /// refuses it the account stays known as signed out, and when the refresh
+  /// fails otherwise or runs past its bound the account is
+  /// [AccountSwitch.unreachable]; the account in use stays in both cases.
+  ///
+  /// Waits for the cleanup of a session that ended, at most [loginTimeout].
+  /// Its database is open before the account changes; the epoch, the key,
+  /// the database in use and the signal for the device controls change
+  /// together, and only then is anything told. No database is wiped.
+  Future<AccountSwitch> switchTo(String key) async {
+    while (true) {
+      // Outside the lock: the cleanup takes the lock of ClientCertificates.
+      final drained = await _drainCleanup(loginTimeout);
+      final outcome = await _accountMutex.protect(() async {
+        // A cleanup that began meanwhile ends first.
+        if (drained && _cleaning != null) return null;
+        final entry = AccountRegistry.entryOf(key);
+        if (entry == null) return AccountSwitch.unknown;
+        final target = _sessionOf(entry.slot);
+        if (identical(target, _active) && loggedIn) return AccountSwitch.switched;
+        return _switchLocked(target);
+      });
+      if (outcome != null) return outcome;
     }
+  }
+
+  /// The caller holds [_accountMutex]. [leaving] is the platform of the
+  /// session in use before, for a caller that already ended it. For
+  /// [fallback], a wait ends and [_Superseded] is thrown once it is no longer
+  /// wanted, at the latest right before the commit.
+  Future<AccountSwitch> _switchLocked(_Session target,
+      {bool refreshFirst = true,
+      PlatformConfig? leaving,
+      _Fallback? fallback}) async {
+    final key = _keyOf(target);
+    if (key == null) return AccountSwitch.unknown;
+    _checkWanted(fallback);
+    // Background sessions are read only now.
+    await _unlessAbandoned(_ensureLoaded(target), fallback);
+    final credentials = target.credentials;
+    if (credentials == null) {
+      return target.readFailed ? AccountSwitch.unreadable : AccountSwitch.signedOut;
+    }
+    if (refreshFirst &&
+        credentials.isExpired &&
+        credentials.refreshToken != null &&
+        await _unlessAbandoned(_serverAvailable(_platformOf(target)), fallback)) {
+      // A refresh given up on here goes on and is applied when it ends.
+      await _unlessAbandoned(
+          _refreshBounded(target, credentials, null), fallback);
+      final refreshed = target.credentials;
+      if (refreshed == null) return AccountSwitch.signedOut;
+      // Never in use with a token the server is known to refuse.
+      if (refreshed.isExpired) return AccountSwitch.unreachable;
+    }
+    final previous = _active;
+    final platformChanged = previous == null ||
+        _platformOf(previous).id != _platformOf(target).id;
+    // The platform an outage mark is about until the commit.
+    final markedOn = leaving ?? sessionPlatform;
+    // A kill after the account changed must not lose the token deletion
+    // that the reset below queues.
+    await _loggedAsync("Could not record the FCM token deletion",
+        () => Settings.setFcmTokenDeletionPending(true));
+    // Before the account changes: whatever reads after it finds this one.
+    await AccountDb.prepare(target.slot);
+    await beforeSwitchCommitForTest?.call();
+    // The pending token deletion stays recorded: a logout since may need it.
+    _checkWanted(fallback);
+    // Taken right before the commit, while the previous session is in use.
+    final deregistration = _fcmDeregistrationOf(previous, target);
+    // The commit point, with no await in between since the check above: the
+    // epoch, the key in the same write as the registry, the database in use
+    // and the signal.
+    AccountEpoch.advance();
+    final saved = Settings.setAccount(key);
+    final signalled = AccountDb.activate(target.slot);
+    loggedIn = true;
+    if (deregistration != null) _startFcmDeregistration(deregistration);
+    await _loggedAsync("Could not record the account in use", () => saved);
+    await signalled;
+    if (platformChanged) {
+      // Checked again for the auth server of the account now in use.
+      _lastOnlineCheck = null;
+    }
+    if (markedOn.id != _platformOf(target).id) {
+      ApiAvailableService().platformChanged();
+    }
+    LiveValues.instance.accountChanged();
+    await _loggedAsync("Could not reset the app state", AppState().onLogout);
+    AppState().notifyListeners();
+    notifyListeners();
+    return AccountSwitch.switched;
+  }
+
+  /// Logs the account in use out and leaves the login screen on top of
+  /// [context]'s navigator; see [logoutActive].
+  Future<void> logout(BuildContext context) async {
+    await logoutActive();
     if (!context.mounted) return;
     Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
-  Future<void> _revokeAndLogOut(oauth2.Credentials credentials) async {
+  /// Logs the account in use out: revokes its session where the auth server
+  /// can be reached, forgets the account and deletes its credentials, live
+  /// certificate, caches and database. Its favorites, sensor tabs and
+  /// dashboards stay. Then the most recently used other signed-in account is
+  /// in use; the key of that one is returned, or null when none is left and
+  /// the login screen shows. The deletion runs on in the background, and at
+  /// the next start when the app ends before it.
+  Future<String?> logoutActive() async {
+    await _loadActive(awaitWipe: false);
+    final session = _active;
+    if (!loggedIn || session == null) return null;
+    final credentials = session.credentials;
+    final changes = session.changes;
+    if (credentials != null && !ApiAvailableService.isPlatformUnreachable) {
+      // Not in local mode, which leaves the auth server reachable.
+      await _revokeSession(session, credentials);
+    }
+    // A login while the revocation ran keeps its session.
+    if (session.changes != changes) return null;
+    return _accountMutex.protect(() => _removeAccount(session, changes));
+  }
+
+  /// The platform and headers to deregister the FCM token from [previous],
+  /// in use until the switch to [target], with its access token while valid;
+  /// nothing is refreshed for it. Null for a session a logout already ended.
+  ({String fcmToken, PlatformConfig platform, Map<String, String> headers})?
+      _fcmDeregistrationOf(_Session? previous, _Session target) {
+    try {
+      if (previous == null || identical(previous, target)) return null;
+      if (!loggedIn || previous.signedOut || _followed != null) return null;
+      if (ApiAvailableService.platformCallsOff) return null;
+      // Still the previous account's answer: this runs before the commit.
+      if (!AccountPermissions.instance.allows(GatedAction.fcmDeregistration)) {
+        return null;
+      }
+      final fcmToken = AppState().fcmToken;
+      final credentials = previous.credentials;
+      if (fcmToken == null || fcmToken.isEmpty || credentials == null) {
+        return null;
+      }
+      final token = credentials.accessToken;
+      if (token.isEmpty) return null;
+      if (credentials.isExpired) {
+        _logger.d("FCM token not deregistered: the previous token expired");
+        return null;
+      }
+      _issue(previous, token);
+      return (
+        fcmToken: fcmToken,
+        platform: _platformOf(previous),
+        headers: _bearer(token),
+      );
+    } catch (e, s) {
+      ErrorReporter.log("Could not prepare the FCM token deregistration", e, s);
+      return null;
+    }
+  }
+
+  /// Runs on its own, bounded by [logoutTimeout]; a failure is only logged,
+  /// as the local deletion of the token makes it worthless anyway.
+  void _startFcmDeregistration(
+      ({String fcmToken, PlatformConfig platform, Map<String, String> headers})
+          deregistration) {
+    Future<void> run() async {
+      final cancel = CancelToken();
+      try {
+        await FcmTokenService.deregisterFcmTokenOn(deregistration.fcmToken,
+                platform: deregistration.platform,
+                headers: deregistration.headers,
+                cancelToken: cancel)
+            .timeout(logoutTimeout);
+      } on TimeoutException {
+        cancel.cancel();
+        _logger.w("FCM token of the previous account not deregistered: "
+            "no answer in time");
+      } catch (e) {
+        _logger.w("FCM token of the previous account not deregistered: "
+            "${FcmTokenService.describe(e)}");
+      }
+    }
+
+    final previous = _fcmDeregistrations;
+    _fcmDeregistrations = Future.wait([previous, run()]).then((_) {});
+  }
+
+  Future<void> _revokeSession(
+      _Session session, oauth2.Credentials credentials) async {
     if (AppState().fcmToken != null) {
       // Never block the logout on this: an unreachable backend used to abort
       // logout here, leaving the user signed in with no way out. A token that
@@ -1174,35 +1846,311 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
         _logger.w("Could not deregister FCM token: $e");
       }
     }
-    final sessions = _sessionChanges;
     try {
-      final reached = await _revoke(credentials)
+      final reached = await _revoke(_platformOf(session), credentials)
           .timeout(logoutTimeout, onTimeout: () => false);
       if (!reached) _logger.w("Token not revoked: the auth server did not answer");
     } catch (e) {
       _logger.w("Token revocation failed: ${_describe(e)}");
     }
     _logger.d("logout");
-    // A login while the revocation ran keeps its session.
-    if (_sessionChanges != sessions) return;
-    await _cleanup();
   }
 
-  /// Revokes the refresh token; false when the auth server could not be
-  /// discovered, as when it does not answer.
-  Future<bool> _revoke(oauth2.Credentials credentials) async {
+  /// The caller holds [_accountMutex].
+  Future<String?> _removeAccount(_Session session, int changes) async {
+    if (session.changes != changes) return null;
+    final key = _keyOf(session);
+    final wasActive = identical(session, _active);
+    // Taken while its registry entry names it.
+    final platform = _platformOf(session);
+    if (wasActive) {
+      // Its rows go with the database; favorites on them are moved first.
+      try {
+        await FavoritesMigration.run();
+      } catch (e, s) {
+        ErrorReporter.log("Could not move the favorites off the cache", e, s);
+      }
+    }
+    _endSessionOf(session);
+    // In one write, which also drops its registry entry, before the deletion,
+    // which may fail or report success without deleting, and before the
+    // fallback: a kill during either leaves this account neither in use nor
+    // listed at the next start, and its slot is never handed out again.
+    await _loggedAsync("Could not record the logout",
+        () => Settings.recordLogout(key, session.slot));
+    String? switchedTo;
+    if (wasActive) {
+      switchedTo = await _fallBackLocked(key, leaving: platform);
+      if (switchedTo == null) {
+        // None left: the login screen. The epoch, the registry without this
+        // account and the signal change together.
+        AccountEpoch.advance();
+        final forgotten = key == null ? null : Settings.forgetAccount(key);
+        final signalled = AccountDb.deactivate();
+        loggedIn = false;
+        _platformLeft(platform);
+        await _loggedAsync("Could not forget the account", () async {
+          await forgotten;
+        });
+        await signalled;
+        _logged("Could not reset the live values",
+            LiveValues.instance.accountChanged);
+        await _loggedAsync("Could not reset the app state", AppState().onLogout);
+        AppState().notifyListeners();
+        notifyListeners();
+      }
+    }
+    // Only when recording the logout failed.
+    if (key != null && AccountRegistry.entryOf(key)?.slot == session.slot) {
+      await _loggedAsync(
+          "Could not forget the account", () => Settings.forgetAccount(key));
+    }
+    notifyListeners();
+    final slot = session.slot;
+    _deletions = _deletions.then((_) => _deleteSlot(slot, key));
+    return switchedTo;
+  }
+
+  /// Makes the most recently used signed-in account other than [leavingKey]
+  /// the one in use and returns its key, null when none could be. One whose
+  /// refresh failed is taken, without a refresh, only when no other could.
+  /// The caller holds [_accountMutex]; [leaving] is as for [_switchLocked].
+  Future<String?> _fallBackLocked(String? leavingKey,
+      {bool refreshFirst = true,
+      PlatformConfig? leaving,
+      _Fallback? fallback}) async {
+    String? unreachable;
+    for (final candidate in accounts) {
+      _checkWanted(fallback);
+      if (candidate.key == leavingKey || !candidate.signedIn) continue;
+      final entry = AccountRegistry.entryOf(candidate.key);
+      if (entry == null) continue;
+      final outcome = await _switchLocked(_sessionOf(entry.slot),
+          refreshFirst: refreshFirst, leaving: leaving, fallback: fallback);
+      if (outcome == AccountSwitch.switched) return candidate.key;
+      if (outcome == AccountSwitch.unreachable) unreachable ??= candidate.key;
+    }
+    // Rather an account whose refresh failed than the login screen; its
+    // requests refresh again.
+    final last = AccountRegistry.entryOf(unreachable);
+    if (last == null) return null;
+    final outcome = await _switchLocked(_sessionOf(last.slot),
+        refreshFirst: false, leaving: leaving, fallback: fallback);
+    return outcome == AccountSwitch.switched ? unreachable : null;
+  }
+
+  /// After Keycloak refused the refresh of the session of [fallback], in use
+  /// until then: as after a logout, the most recently used other signed-in
+  /// account takes over, else the login screen shows. Nothing once a login,
+  /// logout or switch decided, or the bound of [fallback] ended it.
+  Future<void> _fallBackAfterRefusal(_Fallback fallback) =>
+      _accountMutex.protect(() async {
+        if (!identical(_fallback, fallback)) return;
+        if (!_fallbackOpen(fallback)) {
+          _closeFallback(fallback);
+          return;
+        }
+        final key = _keyOf(fallback.session);
+        try {
+          await _fallBackLocked(key,
+              leaving: fallback.markedOn, fallback: fallback);
+        } on _Superseded {
+          // The bound ended it, before any switch.
+        } finally {
+          // Also when a switch threw: never signed in on the ended session.
+          if (identical(_fallback, fallback)) {
+            _closeFallback(fallback);
+            if (_stillOn(fallback)) await _signOutAfterFallback(fallback);
+            _tellSessionEnded(key);
+          }
+        }
+      });
+
+  /// Ends [fallback] at its bound: the login screen shows, as without
+  /// another account, and the account stays known, signed out.
+  void _fallbackExpired(_Fallback fallback) {
+    if (!identical(_fallback, fallback)) return;
+    _closeFallback(fallback);
+    if (!_stillOn(fallback) || !loggedIn) return;
+    _logger.w("No other account took over in time");
+    unawaited(_signOutAfterFallback(fallback));
+    _tellSessionEnded(_keyOf(fallback.session));
+  }
+
+  /// Whether the ended session of [fallback] is still the one in use.
+  bool _stillOn(_Fallback fallback) =>
+      identical(fallback.session, _active) &&
+      fallback.session.changes == fallback.changes;
+
+  /// Throws [_Superseded] once [fallback] is no longer wanted.
+  void _checkWanted(_Fallback? fallback) {
+    if (fallback != null && !identical(_fallback, fallback)) {
+      throw const _Superseded();
+    }
+  }
+
+  /// [step]'s result, or [_Superseded] as soon as [fallback] is no longer
+  /// wanted; [step] then runs on.
+  Future<T> _unlessAbandoned<T>(Future<T> step, _Fallback? fallback) async {
+    if (fallback == null) return step;
+    _checkWanted(fallback);
+    final abandoned = fallback.closed.future.then<T>((_) => throw const _Superseded());
+    unawaited(step.then((_) {}, onError: (Object _) {}));
+    final result = await Future.any([step, abandoned]);
+    _checkWanted(fallback);
+    return result;
+  }
+
+  bool _fallbackOpen(_Fallback? fallback) =>
+      fallback != null && loggedIn && _stillOn(fallback);
+
+  void _closeFallback(_Fallback fallback) {
+    fallback.bound?.cancel();
+    if (!fallback.closed.isCompleted) fallback.closed.complete();
+    if (identical(_fallback, fallback)) _fallback = null;
+    notifyListeners();
+  }
+
+  /// The login screen after a fallback that found no account: signed out at
+  /// once, then the state in memory is reset.
+  Future<void> _signOutAfterFallback(_Fallback fallback) async {
+    loggedIn = false;
+    // A connection set up in the window must not outlive it.
+    _logged("Could not reset the live values",
+        LiveValues.instance.accountChanged);
+    _platformLeft(fallback.markedOn);
+    notifyListeners();
+    await _loggedAsync("Could not reset the app state", AppState().onLogout);
+  }
+
+  /// Whether an account other than [key] is signed in; false when that
+  /// cannot be read.
+  bool _othersSignedIn(String? key) {
+    try {
+      return accounts.any((a) => a.key != key && a.signedIn);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Drops the outage mark when the session's platform is no longer
+  /// [markedOn], the one the mark was about.
+  static void _platformLeft(PlatformConfig? markedOn) {
+    if (markedOn == null) return;
+    _logged("Could not drop the outage mark", () {
+      if (markedOn.id != sessionPlatform.id) {
+        ApiAvailableService().platformChanged();
+      }
+    });
+  }
+
+  /// Fires [sessionEnds] for the account [key], with the account in use now.
+  void _tellSessionEnded(String? key) {
+    if (key == null) return;
+    _logged("Could not tell that a session ended", () {
+      final known = accounts;
+      final ended = known.where((a) => a.key == key).firstOrNull;
+      if (ended == null) return;
+      final inUse =
+          loggedIn ? known.where((a) => a.active && a.key != key).firstOrNull : null;
+      _sessionEnds.add(SessionEnd(ended: ended, inUse: inUse));
+    });
+  }
+
+  /// Deletes what [slot] holds of the account [key] that logged out, unless
+  /// the slot is in use or signalled to the device controls; the record of
+  /// the deletion ends only once every part succeeded. Never throws.
+  Future<void> _deleteSlot(String slot, String? key) async {
+    try {
+      if (_slotInUse() == slot || AccountDb.activeSlot == slot) return;
+      if (await ActiveSlotSignal.read() == slot) return;
+    } catch (e, s) {
+      ErrorReporter.log("Could not check the slot to delete", e, s);
+      return;
+    }
+    final session = _sessions[slot] ?? _Session(slot);
+    session.changes++;
+    var complete = await _deleteStored(session);
+    Future<void> part(String message, Future<void> Function() step) async {
+      try {
+        await step();
+      } catch (e, s) {
+        complete = false;
+        ErrorReporter.log(message, e, s);
+      }
+    }
+
+    // Not when the account signed in again on another slot, whose
+    // certificate it would be.
+    if (key != null) {
+      await part(
+          "Could not delete the live client certificate",
+          () => ClientCertificates.forget(key,
+              unless: () => (AccountRegistry.entryOf(key)?.slot ?? slot) != slot));
+    }
+    await part("Could not clear the HTTP cache",
+        () async => (await CacheHelper.httpCacheStore(slot)).clean());
+    await part("Could not delete the account database",
+        () => AccountDb.delete(slot));
+    if (!complete) return;
+    if (identical(_sessions[slot], session)) _sessions.remove(slot);
+    await _loggedAsync(
+        "Could not record the deleted slot", () => Settings.slotDeleted(slot));
+  }
+
+  /// Retries the deletions that a logout could not finish before the app
+  /// ended.
+  Future<void> _deletePendingSlots() async {
+    final Map<String, String> pending;
+    try {
+      pending = Settings.getSlotsToDelete();
+    } catch (_) {
+      return;
+    }
+    for (final MapEntry(key: slot, value: key) in pending.entries) {
+      _deletions =
+          _deletions.then((_) => _deleteSlot(slot, key.isEmpty ? null : key));
+    }
+    await _deletions;
+  }
+
+  /// Completes once the deletions begun so far have ended.
+  @visibleForTesting
+  Future<void> get deletionsForTest => _deletions;
+
+  /// Awaited by a switch right before its last check and commit.
+  @visibleForTesting
+  static Future<void> Function()? beforeSwitchCommitForTest;
+
+  /// Completes once the fallbacks begun so far have ended.
+  @visibleForTesting
+  Future<void> get fallbacksForTest => _fallbacks;
+
+  /// Completes once the FCM token deregistrations begun so far have ended.
+  @visibleForTesting
+  Future<void> get fcmDeregistrationsForTest => _fcmDeregistrations;
+
+  /// Revokes the refresh token at [platform]; false when the auth server
+  /// could not be discovered, as when it does not answer.
+  Future<bool> _revoke(
+      PlatformConfig platform, oauth2.Credentials credentials) async {
     final token = credentials.refreshToken;
     if (token == null) return true;
-    final discovery = await _discover(retryNow: true, bound: logoutTimeout);
+    final discovery =
+        await _discover(platform, retryNow: true, bound: logoutTimeout);
     if (discovery == null) return false;
     final endpoint = discovery.revocationEndpoint;
     if (endpoint == null) return true;
+    if (!TokenGuard.allowsAuthCall(platform, endpoint)) {
+      _logger.w("Not revoked: the revocation endpoint is not the auth server");
+      return false;
+    }
     final client = httpClient();
     try {
       final response = await client.post(endpoint, body: {
         'token': token,
         'token_type_hint': 'refresh_token',
-        'client_id': _clientId,
+        'client_id': platform.clientId,
       });
       if (response.statusCode != 200) {
         throw HttpException("Revocation answered ${response.statusCode}");
@@ -1213,42 +2161,62 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Ends the session in memory, so nothing uses it while the cleanup runs.
-  void _endSession() {
-    _sessionChanges++;
-    _signedOut = true;
-    _credentials = null;
-    _refreshing = null;
-    loggedIn = false;
-    notifyListeners();
+  /// Ends [session] in memory, so nothing uses it while the cleanup runs, and
+  /// every token it handed out.
+  static void _endSessionOf(_Session session) {
+    session.changes++;
+    session.signedOut = true;
+    session.credentials = null;
+    session.refreshing = null;
+    TokenGuard.ended(session.slot);
   }
 
-  /// Runs [steps] as the current cleanup; a failure in them is logged.
+  /// In the controls engine, which writes nothing: [session] ended here is
+  /// read again at the next call, as the app may have stored new credentials.
+  void _forgetInEngine(_Session session) {
+    session.signedOut = false;
+    session.loaded = false;
+  }
+
+  /// Runs [steps] as the current cleanup, which [_cleaning] holds until it
+  /// ends; a failure in them is logged.
   Future<void> _runCleanup(Future<void> Function() steps) {
-    final running = () async {
+    final done = Completer<void>();
+    _cleaning = done.future;
+    () async {
       try {
         await steps();
       } catch (e, s) {
         ErrorReporter.log("Logout cleanup failed", e, s);
+      } finally {
+        if (identical(_cleaning, done.future)) _cleaning = null;
+        done.complete();
       }
     }();
-    _cleaning = running;
-    return running;
+    return done.future;
+  }
+
+  /// Whether the cleanups running, and those they lead to, ended within
+  /// [bound].
+  Future<bool> _drainCleanup(Duration bound) async {
+    Future<void> drain() async {
+      for (var running = _cleaning; running != null; running = _cleaning) {
+        await running;
+      }
+    }
+
+    try {
+      await drain().timeout(bound);
+      return true;
+    } on TimeoutException {
+      return false;
+    }
   }
 
   /// Waits at most [loginTimeout]; a cleanup that ran on past it could still
   /// clear the next session's state, so the login fails instead.
   Future<void> _awaitCleanup() async {
-    Future<void> drain() async {
-      for (var running = _cleaning; running != null; running = _cleaning) {
-        await running;
-        if (identical(_cleaning, running)) _cleaning = null;
-      }
-    }
-
-    try {
-      await drain().timeout(loginTimeout);
-    } on TimeoutException {
+    if (!await _drainCleanup(loginTimeout)) {
       _logger.w("The cleanup of the last logout has not ended");
       throw AuthException("Can't login, are you online?");
     }
@@ -1262,34 +2230,54 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   @visibleForTesting
   static Future<bool> Function()? serverAvailableOverride;
 
-  /// Runs the logout without the revocation, as offline or after a refresh
-  /// Keycloak refused.
+  /// Runs the end of the session in use without the revocation, as after a
+  /// refresh Keycloak refused: the account stays known, signed out, and
+  /// another signed-in one takes over.
   @visibleForTesting
   Future<void> onLogoutForTest() => _cleanup();
 
-  /// Records the account [sub] as signed in, as every sign-in path does
-  /// before [loggedIn] flips, and waits for the wipe retry that follows.
+  /// Records [sub] as the account whose credentials the slot in use holds,
+  /// as the load of the stored credentials does before [loggedIn] flips, and
+  /// waits for the wipe retry that follows. Another account than the slot's
+  /// takes the slot over after its data is wiped, as for credentials a kill
+  /// left behind in a version from before slots.
   @visibleForTesting
   Future<void> rememberAccountForTest(String sub) async {
-    await _rememberAccount(sub);
+    final session = _active;
+    if (session == null) return;
+    await _rememberAccount(session, sub);
     await _wipeRetry;
   }
 
-  /// Forgets the session in memory, the discovery and a failed one, without
+  /// Forgets the sessions in memory, the discovery and a failed one, without
   /// logging out; what runs on from before is dropped when it ends.
   @visibleForTesting
   Future<void> resetForTest() async {
     cancelCodeLogin();
-    _sessionChanges++;
-    _credentials = null;
-    _refreshing = null;
+    for (final session in _sessions.values) {
+      session.changes++;
+    }
+    _sessions.clear();
+    _followed = null;
+    Settings.followSignal(null);
+    TokenGuard.clear();
+    _logins = 0;
+    _codeStarts = 0;
+    final fallback = _fallback;
+    if (fallback != null) {
+      fallback.bound?.cancel();
+      if (!fallback.closed.isCompleted) fallback.closed.complete();
+      _fallback = null;
+    }
+    _fallbacks = Future.value();
+    fallingBackForTest = false;
     _cleaning = null;
-    _runningDiscovery = null;
+    _deletions = Future.value();
+    _fcmDeregistrations = Future.value();
+    _runningDiscoveries.clear();
     _discoveries.clear();
-    _discoveryFailedAt = null;
-    _signedOut = false;
-    _loaded = false;
-    _readFailed = false;
+    _discoveryFailedAt.clear();
+    _lastOnlineCheck = null;
     loggedIn = false;
     isInitialized = false;
     presumed = false;
@@ -1297,30 +2285,98 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     _initDone = Completer<void>();
   }
 
-  /// Every logout, with or without the revocation before it: no step needs
-  /// the network. Signed out at once, before the cleanup.
+  /// The end of the session in use after Keycloak refused its refresh, and
+  /// the test hooks' logout: no step needs the network, and the account
+  /// stays known, signed out, with its database. With another account signed
+  /// in, that one takes over once the cleanup ended, as after a logout; until
+  /// then [fallingBack] is set and the requests are cancelled, for at most
+  /// [loginTimeout]. Else the login screen shows at once.
   Future<void> _cleanup() {
-    _endSession();
-    return _runCleanup(_clearSessionData);
+    final session = _active;
+    final wasSignedIn = loggedIn;
+    // The platform the outage mark is about until the session in use changes.
+    PlatformConfig? markedOn;
+    try {
+      markedOn = sessionPlatform;
+    } catch (_) {
+      markedOn = null;
+    }
+    if (session != null) _endSessionOf(session);
+    if (_followed != null) {
+      // The engine follows the app's signal instead of falling back.
+      loggedIn = false;
+      notifyListeners();
+      if (session != null) _forgetInEngine(session);
+      return Future.value();
+    }
+    // Taken now: the cleanup acts on this session's account, slot and
+    // database, also once a switch has made another one the one in use.
+    String? account;
+    try {
+      account = (session == null ? null : _keyOf(session)) ?? Settings.getAccount();
+    } catch (_) {
+      account = null;
+    }
+    _Fallback? fallback;
+    if (session != null && wasSignedIn && _othersSignedIn(account)) {
+      final previous = _fallback;
+      if (previous != null) _closeFallback(previous);
+      fallback = _Fallback(session, session.changes, markedOn);
+      _fallback = fallback;
+      final bounded = fallback;
+      bounded.bound = Timer(loginTimeout, () => _fallbackExpired(bounded));
+    } else {
+      loggedIn = false;
+      _platformLeft(markedOn);
+    }
+    notifyListeners();
+    if (session != null && wasSignedIn && fallback == null) {
+      _tellSessionEnded(account);
+    }
+    final db = session != null && AccountDb.activeSlot == session.slot
+        ? AccountDb.active
+        : null;
+    final cleaned = _runCleanup(() => _clearSessionData(session, account, db,
+        resetState: fallback == null));
+    if (fallback == null) return cleaned;
+    final fellBack = fallback;
+    // Not part of the cleanup, which a login waits for.
+    final done = cleaned.then((_) => _loggedAsync(
+        "Could not fall back to another account",
+        () => _fallBackAfterRefusal(fellBack)));
+    _fallbacks = Future.wait([_fallbacks, done]).then((_) {});
+    return done;
   }
 
-  /// What a session leaves beyond [_endSession]. The stored credentials go
-  /// first, and each later step runs whatever the others do.
-  Future<void> _clearSessionData() async {
+  /// What a session leaves beyond the end in memory. The stored credentials
+  /// go first, and each later step runs whatever the others do. [resetState]
+  /// false leaves the reset of the app state to the fallback.
+  Future<void> _clearSessionData(_Session? session, String? account, Isar? db,
+      {bool resetState = true}) async {
     _logged("Could not reset the live values", () {
       AccountEpoch.advance();
       LiveValues.instance.accountChanged();
     });
-    // Before the deletion, which may fail or report success without deleting.
-    await _markSignedOut(true);
-    await _deleteStored();
+    final epoch = AccountEpoch.current;
+    if (session != null) {
+      // Before the deletion, which may fail or report success without deleting.
+      await _markSignedOut(session.slot, true);
+      await _deleteStored(session);
+    }
     // The live client certificate logs into the broker as this user until it
-    // expires; it must not outlive the session.
+    // expires; it must not outlive the session, nor be read again meanwhile.
     await _loggedAsync("Could not delete the live client certificate", () async {
-      final account = Settings.getAccount();
       if (account != null) await ClientCertificates.forget(account);
     });
-    await _loggedAsync("Could not clear the cache", CacheHelper.clearCache);
+    // Before a fallback, which retires this database.
+    await _loggedAsync("Could not clear the cache", () async {
+      if (session == null) return CacheHelper.clearCache();
+      if (db != null) return CacheHelper.clearCache(slot: session.slot, db: db);
+      // Its database is not open; only its HTTP cache is cleared.
+      await (await CacheHelper.httpCacheStore(session.slot)).clean();
+    });
+    // A switch since reset the state for the account it put in use.
+    if (!resetState || epoch != AccountEpoch.current) return;
     await _loggedAsync("Could not reset the app state", AppState().onLogout);
   }
 
@@ -1341,30 +2397,65 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  /// The headers of the session in use at the call. Throws a cancellation
+  /// ([AccountChangedException]) when that session ended or a switch made
+  /// another one the one in use before they are ready, and an
+  /// [AuthException] when none is signed in.
   Future<Map<String, String>> getHeaders() async {
     if (headersOverride != null) return headersOverride!();
     // The tabs of a presumed session ask before the credentials are read.
     if (presumed) await _initDone.future;
-    if (!loggedIn && _readFailed) await _ensureLoaded();
+    // Not waiting for a wipe, which may wait for this caller.
+    if (!loggedIn && (_active?.readFailed ?? false)) {
+      await _loadActive(awaitWipe: false);
+    }
+    final session = _active;
     if (!loggedIn) {
       notifyListeners();
       throw AuthException("Not logged in");
     }
+    // Signed in without a live session: a logout ended it, and its fallback
+    // has not switched yet.
+    if (session == null) throw AccountChangedException.cancel(RequestOptions());
+    _checkStillActive(session);
     if (ApiAvailableService.platformCallsOff) {
       // Nothing waits on the auth server here: the interceptor refuses the
-      // platform requests, and a gateway request gets the stored token.
-      return _storedHeaders();
+      // platform requests.
+      return _headersOf(session, await _tokenOf(session));
     }
-    if (!(await refreshToken())) {
+    if (!(await _m.protect(() => __refresh(session: session)))) {
+      // Still signed in, a session that ended or was replaced meanwhile is a
+      // switch; empty headers are for a refresh that failed or was refused.
+      if (loggedIn) _checkStillActive(session);
       return {};
     }
-    return {"authorization": "Bearer ${await getToken()}", "content-type": Headers.jsonContentType};
+    return _headersOf(session, await _tokenOf(session));
   }
 
-  Future<Map<String, String>> _storedHeaders() async {
-    final token = await getToken();
+  /// The headers carrying [token] of [session], recorded with [TokenGuard];
+  /// none once another session is in use.
+  Map<String, String> _headersOf(_Session session, String token) {
+    _checkStillActive(session);
     if (token.isEmpty) return {};
-    return {"authorization": "Bearer $token", "content-type": Headers.jsonContentType};
+    _issue(session, token);
+    return _bearer(token);
+  }
+
+  static Map<String, String> _bearer(String token) =>
+      {"authorization": "Bearer $token", "content-type": Headers.jsonContentType};
+
+  void _checkStillActive(_Session session) {
+    if (!identical(session, _active) || !loggedIn || session.signedOut) {
+      throw AccountChangedException.cancel(RequestOptions());
+    }
+  }
+
+  void _issue(_Session session, String token) {
+    final credentials = session.credentials;
+    TokenGuard.issued(token,
+        slot: session.slot,
+        platform: _platformOf(session),
+        expiration: credentials?.accessToken == token ? credentials?.expiration : null);
   }
 
   Future<bool> refreshToken({bool skipLock = false}) async {
@@ -1374,53 +2465,95 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     return await _m.protect(__refresh);
   }
 
-  /// [bound] replaces [clientSetupTimeout] and [tokenRefreshTimeout].
-  Future<bool> __refresh({Duration? bound}) async {
-    await _ensureLoaded();
-    if (tokenValid) return true;
-    final credentials = _credentials;
-    if (loggedIn &&
-        credentials != null &&
+  /// Refreshes [session], by default the one in use, while it is the one in
+  /// use: a background session is refreshed only once a switch makes it the
+  /// one in use. [bound] replaces [clientSetupTimeout] and
+  /// [tokenRefreshTimeout].
+  Future<bool> __refresh({Duration? bound, _Session? session}) async {
+    final of = session ?? _active;
+    if (of == null) return false;
+    await _ensureLoaded(of);
+    if (_valid(of)) return true;
+    if (!identical(of, _active) || !loggedIn) return false;
+    final credentials = of.credentials;
+    if (credentials != null &&
         credentials.refreshToken != null &&
-        (await _serverAvailable())) {
-      return _refreshBounded(credentials, bound);
+        (await _serverAvailable(_platformOf(of)))) {
+      return _refreshBounded(of, credentials, bound);
     }
     return false;
   }
 
-  bool get tokenValid => loggedIn && (_credentials == null || !_credentials!.isExpired); //assumed logged in when offline
+  /// False for a session that ended, also while it is still the one in use.
+  bool get tokenValid {
+    final session = _active;
+    if (!loggedIn || session == null || session.signedOut) return false;
+    final credentials = session.credentials;
+    return credentials == null || !credentials.isExpired; //assumed logged in when offline
+  }
 
-  bool get loggingIn => _m.isLocked;
+  bool get loggingIn => _m.isLocked || _logins > 0;
+
+  /// Whether a sign-in with a code got its tokens and starts their session:
+  /// a cancel no longer stops it. Unlike [loggingIn], a refresh does not set
+  /// it. Listeners are told when it changes.
+  bool get codeSessionStarting => _codeStarts > 0;
 
   Future<String> getToken() async {
-    final credentials = _credentials;
+    final session = _active;
+    if (session == null) return "";
+    final token = await _tokenOf(session);
+    if (token.isNotEmpty) _issue(session, token);
+    return token;
+  }
+
+  /// The access token of [session]; none of a session that ended, whose
+  /// stored credentials may outlive it until the deletion.
+  Future<String> _tokenOf(_Session session) async {
+    final credentials = session.credentials;
     if (credentials != null) return credentials.accessToken;
+    if (_ended(session)) return "";
+    final changes = session.changes;
     try {
-      final stored = await _storage.read(key: _credentialsKey);
-      if (stored != null) return _parse(stored)?.accessToken ?? "";
+      final stored = await _storage.read(key: credentialsKeyOf(session.slot));
+      if (stored == null || session.changes != changes || _ended(session)) {
+        return "";
+      }
+      return _parse(stored)?.accessToken ?? "";
     } catch (e) {
       _logger.w("Could not read the stored credentials: ${e.runtimeType}");
     }
     return "";
   }
 
+  /// Whether [session] ended here or, in the app, was marked signed out.
+  bool _ended(_Session session) =>
+      session.signedOut || (_followed == null && _signedOutMarked(session.slot));
+
   String? getUsername() {
-    final credentials = _credentials;
+    final credentials = _active?.credentials;
     if (credentials == null) return null;
+    return _usernameOf(credentials);
+  }
+
+  static String? _usernameOf(oauth2.Credentials credentials) {
     final claims = _claimsOf(credentials);
     return (claims["username"] ?? claims["preferred_username"] ?? claims["sub"])
         ?.toString();
   }
 
-  Future<bool> _serverAvailable() async {
+  Future<bool> _serverAvailable(PlatformConfig platform) async {
     if (serverAvailableOverride != null) return serverAvailableOverride!();
-    if (_lastOnlineCheck != null && DateTime.now().difference(_lastOnlineCheck!) < _checkCacheDuration) {
+    if (_lastOnlineCheck != null &&
+        _checkedPlatform == platform.id &&
+        DateTime.now().difference(_lastOnlineCheck!) < _checkCacheDuration) {
       return _checkCache;
     }
     // checkConnectivity returns a List since connectivity_plus 6, so comparing
     // it to a single value was always false and this fast path never fired -
     // an offline logout waited out the 5s connect timeout below instead.
     final connectivity = await Connectivity().checkConnectivity();
+    _checkedPlatform = platform.id;
     if (connectivity.isEmpty ||
         connectivity.contains(ConnectivityResult.none)) {
       _checkCache = false;
@@ -1429,7 +2562,7 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     }
     try {
       final dio = await DioFactory.create(DioConfig.standard);
-      final resp = await dio.get(discoveryUrl);
+      final resp = await dio.get(_discoveryUrlOf(platform));
       _checkCache = resp.statusCode == 200;
     } catch (e) {
       _checkCache = false;
@@ -1439,6 +2572,92 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     return _checkCache;
   }
 }
+
+/// What [Auth.switchTo] did.
+enum AccountSwitch {
+  /// The account is the one in use now.
+  switched,
+
+  /// Its session ended; it can sign in again. The account in use stayed.
+  signedOut,
+
+  /// Its credentials could not be read yet, as on an iPhone before the first
+  /// unlock. The account in use stayed.
+  unreadable,
+
+  /// Its token expired and the refresh failed or ran past its bound; it stays
+  /// signed in. The account in use stayed.
+  unreachable,
+
+  /// No such account is known.
+  unknown,
+}
+
+/// An account as the account list shows it.
+class AccountInfo {
+  const AccountInfo({
+    required this.key,
+    required this.platform,
+    required this.username,
+    required this.active,
+    required this.signedIn,
+    required this.lastUsed,
+  });
+
+  final String key;
+  final PlatformConfig platform;
+  final String? username;
+
+  /// Whether it is the account in use.
+  final bool active;
+
+  /// False once Keycloak ended its session; it can sign in again.
+  final bool signedIn;
+  final int lastUsed;
+}
+
+/// The session in use that Keycloak ended, and what the app went on with.
+class SessionEnd {
+  const SessionEnd({required this.ended, required this.inUse});
+
+  /// The account whose session ended; it stays known, signed out.
+  final AccountInfo ended;
+
+  /// The account in use since, or null when the login screen shows.
+  final AccountInfo? inUse;
+}
+
+/// The session state of one account slot.
+class _Session {
+  _Session(this.slot);
+
+  final String slot;
+  oauth2.Credentials? credentials;
+
+  /// The refresh request still running, also after its caller gave up on it.
+  /// A refresh of the same credentials waits on it instead of sending their
+  /// refresh token a second time, unless it is older than [Auth.loginTimeout].
+  _Refresh? refreshing;
+
+  /// Whether the storage answered a read of the credentials. A read that
+  /// failed, as on an iPhone before its first unlock, leaves it false and
+  /// deletes nothing, so the next call reads again.
+  bool loaded = false;
+
+  /// Whether the last read of the credentials failed.
+  bool readFailed = false;
+
+  /// Set by every logout, cleared by a completed login with credentials.
+  /// While set, the storage is not read: a deletion that failed would sign
+  /// the logged-out account back in. [Settings.getSignedOut] does the same
+  /// across starts.
+  bool signedOut = false;
+
+  /// Advanced by every login and logout of this slot. An operation that ends
+  /// late compares it to tell whether the session it ran for still exists.
+  int changes = 0;
+}
+
 
 /// The endpoints of a discovery document.
 class _Discovery {
@@ -1547,6 +2766,36 @@ class _CodeLogin {
   }
 }
 
+/// The fallback after a refused refresh of [session], in use until then.
+class _Fallback {
+  _Fallback(this.session, this.changes, this.markedOn);
+
+  final _Session session;
+
+  /// [_Session.changes] once it ended.
+  final int changes;
+
+  /// The platform the outage mark was about.
+  final PlatformConfig? markedOn;
+
+  /// Ends it at [Auth.loginTimeout].
+  Timer? bound;
+
+  /// Completes once it is no longer wanted.
+  final closed = Completer<void>();
+}
+
+/// Thrown by a switch that a fallback no longer wants.
+class _Superseded implements Exception {
+  const _Superseded();
+}
+
+/// Thrown instead of a refresh whose token endpoint is not the auth server of
+/// the session's platform.
+class _ForeignEndpoint implements Exception {
+  const _ForeignEndpoint();
+}
+
 /// A discovery request and when it started.
 class _RunningDiscovery {
   _RunningDiscovery(this.result, this.url, this.startedAt);
@@ -1562,12 +2811,16 @@ class _RunningDiscovery {
 
 /// A refresh request and the session it started in.
 class _Refresh {
-  _Refresh(this.from, this.sessions, this.epoch, this.startedAt, this.request);
+  _Refresh(this.session, this.from, this.sessions, this.epoch, this.startedAt,
+      this.request);
+
+  /// Its outcome is stored there, also once another session is in use.
+  final _Session session;
 
   /// The session's credentials it refreshes.
   final oauth2.Credentials from;
 
-  /// [Auth._sessionChanges] when it started.
+  /// [_Session.changes] when it started.
   final int sessions;
 
   /// [ApiAvailableService.reachabilityEpoch] when it started.

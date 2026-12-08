@@ -26,7 +26,7 @@ import 'package:mobile_app/services/auth.dart';
 
 class ConceptsService {
 
-  static String uri =
+  static String get uri =>
       '${Settings.getApiUrl() ?? 'localhost'}/device-repository/v2/concepts-with-characteristics';
 
   static Future<List<Concept>> getConcepts(

@@ -34,8 +34,29 @@ Cleared only by a successful probe: the auth server's discovery document
 answers 200 and the API host answers anything but 502, 503 or 504. The probe
 runs every 60 s while the state is set, on resume, and when the local mode is
 switched off. There is no timer while the platform is reachable or the local
-mode is on, and no probe in the local mode. A failure of a request that left before the last successful
-probe is dropped (`reachabilityEpoch`).
+mode is on, and no probe in the local mode.
+
+The mark is about the platform of the session in use, or of the login choice
+while nobody is signed in (`Auth.sessionPlatform`), the platform where it was
+observed. The probe asks that platform's auth server and API. A failure of a
+request that left before the last successful probe is dropped
+(`reachabilityEpoch`).
+
+`ApiAvailableService.platformChanged()` ends the mark of the platform left: it
+clears the mark, stops the rechecks, forgets a running probe and advances
+`reachabilityEpoch`. A failure observed before it, and a probe started before
+it, change nothing afterwards: `confirmUnreachable` and the recheck read the
+epoch before they probe and drop the result when it moved. It tells the
+listeners of `platformUnreachable`, not `platformFound`, so nothing reloads
+for it. It is called
+
+- when a switch (`Auth.switchTo`) or a logout's fall back puts an account of
+  another platform in use,
+- in `Auth.selectPlatform` when the login choice changes,
+- and when no account remains, after a logout, a refused renewal or a fall back
+  that ended at its bound, if the session platform is no longer the one the mark was about (`_platformLeft`).
+
+A switch between accounts of one platform leaves the mark alone.
 
 A probe that clears the state fires `ApiAvailableService.platformFound`. On it
 `AppState` runs the refreshes of a resume (`docs/cache-freshness.md`), and the
@@ -51,9 +72,10 @@ Both only in the foreground; in the background the next resume does it.
 - `ErrorReporter` logs a missing connection without a toast.
 - The device list and the sensors page ask the platform for no connection
   state, also not after a failed gateway status request. A device no gateway
-  serves keeps the unknown state of a cached device. Its read commands still go
-  through `DeviceCommandsService.runCommands`, where the interceptor refuses
-  them before any I/O and each is answered with the offline 502
+  serves keeps the unknown state of a cached device. Its readings ask the
+  platform for nothing: stored values are not requested while platform calls
+  are off, and what still goes through `DeviceCommandsService.runCommands` is
+  refused by the interceptor before any I/O and answered with the offline 502
   (`docs/device-commands.md`). A gateway without the Device Command module
   leaves every read to the platform, so none is answered; the gateway panel
   says when the module is missing.
@@ -69,8 +91,8 @@ of it while "Platform not reachable" shows (`docs/live-values.md`).
 
 ## Bounds in Auth
 
-The session is one `flutter_secure_storage` entry, the `oauth2` credentials
-with their token endpoint, so the start and a refresh need no discovery; login
+The session of each account is one `flutter_secure_storage` entry on its slot,
+the `oauth2` credentials with their token endpoint, so the start and a refresh need no discovery; login
 and logout fetch the discovery document for their endpoints. A refresh is
 bounded by `tokenRefreshTimeout` (5 s). Credentials moved from the
 openidconnect package lack the token endpoint; the discovery their first
@@ -92,7 +114,8 @@ rotated the refresh token. An `invalid_grant` of a refresh replaced by a newer
 one that still runs is left to that one. A password grant that ends after its
 bound starts no session.
 
-Only `invalid_grant` on a refresh logs out. A transport error, a timeout, a
+Only `invalid_grant` on a refresh ends a session
+(`docs/favorites-and-account-switch.md`, "Refused renewal"). A transport error, a timeout, a
 5xx or another OAuth error keeps the credentials. A storage that cannot be
 read, as on an iPhone before its first unlock, deletes nothing: the login
 screen shows, and the next `getHeaders()`, login or app resume reads again.
@@ -110,8 +133,8 @@ A logout while the platform is unreachable logs out without revoking; in local
 mode it revokes. A revocation is bounded together with its discovery by
 `logoutTimeout` (5 s); past it, or without a discovery, the logout goes on
 without it. Every logout then runs the same local cleanup, none of which needs
-the network: the stored credentials, the live client certificate, the HTTP and
-metadata caches and the state in memory go.
+the network: the stored credentials, the live client certificate, the HTTP
+cache and the database of the account's slot and the state in memory go.
 
 ### Sign-in with a code
 
