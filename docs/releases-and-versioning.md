@@ -153,7 +153,16 @@ out with `play-upload.py`:
 Play gives each device the highest version code of all tracks its account is
 a tester in. Internal testers therefore get dev and master builds, the closed
 test only master builds; the tester lists take the place of the "Get
-Pre-Releases" switch. The job does not hold up the GitHub release, and a
+Pre-Releases" switch.
+
+Being on a tester list is not enough: each tester accepts the invitation once
+per track, with the Google account the Play Store on the device uses, through
+the track's opt-in link ("Copy link" on the track's Testers tab). Internal and
+closed tests have separate links. An account that accepted only the closed
+test gets master builds and never a dev build, while the console shows the
+tester as listed.
+
+The job does not hold up the GitHub release, and a
 re-run assigns a bundle that was already uploaded instead of uploading it
 again. The upload replaces the releases on the track with this one and rolls
 it out to all testers of the track; on the closed test that starts the review.
