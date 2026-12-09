@@ -160,7 +160,9 @@ per track, with the Google account the Play Store on the device uses, through
 the track's opt-in link ("Copy link" on the track's Testers tab). Internal and
 closed tests have separate links. An account that accepted only the closed
 test gets master builds and never a dev build, while the console shows the
-tester as listed.
+tester as listed. After a late opt-in the Play Store on the device keeps the
+old tester state: clearing its cache is not enough, clearing its storage
+("Clear data") makes it offer the update.
 
 The job does not hold up the GitHub release, and a
 re-run assigns a bundle that was already uploaded instead of uploading it
