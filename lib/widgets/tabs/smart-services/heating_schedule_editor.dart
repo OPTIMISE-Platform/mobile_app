@@ -49,6 +49,12 @@ class _Row {
   /// A whole-day row keeps its [from], so a stored 24:00 to 24:00 stays as it is.
   HeatingWindow get window => HeatingWindow(days.toList()..sort(), from, allDay ? from : to, temperature);
 
+  /// The same times and temperature for the weekdays this row leaves out, or for the same ones when it has all seven.
+  _Row copyForOtherDays() {
+    final others = {for (var d = 0; d < 7; d++) if (!days.contains(d)) d};
+    return _Row(others.isEmpty ? {...days} : others, from, to, temperature, allDay);
+  }
+
   String? get problem {
     if (days.isEmpty) return "Pick at least one weekday.";
     if (!allDay && from == to) return "From and To must differ, or choose All day.";
@@ -150,6 +156,9 @@ class _HeatingScheduleEditorState extends State<HeatingScheduleEditor> {
   Widget _rowCard(BuildContext context, int i, _Row row) {
     final theme = Theme.of(context);
     final problem = row.problem;
+    final overlap = problem == null
+        ? heatingOverlapDays(row.window, [for (final o in _rows) if (o != row && o.problem == null) o.window])
+        : const <int>[];
     return Card(
       elevation: 0,
       color: theme.colorScheme.surfaceContainerHigh,
@@ -173,6 +182,11 @@ class _HeatingScheduleEditorState extends State<HeatingScheduleEditor> {
               Switch.adaptive(value: row.allDay, onChanged: (on) => _changed(() => row.allDay = on)),
               const Spacer(),
               IconButton(
+                tooltip: "Copy time window",
+                icon: const Icon(Icons.copy),
+                onPressed: () => _changed(() => _rows.insert(i + 1, row.copyForOtherDays())),
+              ),
+              IconButton(
                 tooltip: "Delete time window",
                 icon: const Icon(Icons.delete),
                 onPressed: () => _changed(() => _rows.removeAt(i)),
@@ -190,6 +204,10 @@ class _HeatingScheduleEditorState extends State<HeatingScheduleEditor> {
               onPlus: row.temperature < heatingMaxTemperature ? () => _changed(() => row.temperature = heatingMove(row.temperature, 1, _step)) : null,
             ),
             if (problem != null) Text(problem, style: TextStyle(color: theme.colorScheme.error)),
+            if (problem == null && !row.allDay && row.from > row.to) Text("Ends the next day.", style: theme.textTheme.bodySmall),
+            if (overlap.isNotEmpty)
+              Text("Overlaps another time window on ${overlap.map((d) => heatingDayNames[d]).join(", ")}. The warmer one applies.",
+                  style: theme.textTheme.bodySmall),
           ],
         ),
       ),

@@ -262,6 +262,22 @@ class HeatingZonesEditPage extends StatefulWidget {
 class _HeatingZonesEditPageState extends State<HeatingZonesEditPage> {
   // A stored plan that is already invalid cannot be saved as it is.
   late HeatingPlan? _current = widget.initial.problem(widget.thermostats) == null ? widget.initial : null;
+  bool _changed = false;
+
+  Future<void> _leave() async {
+    final discard = await showAdaptiveDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog.adaptive(
+        title: const Text("Discard changes?"),
+        content: const Text("The heating plan was changed and not saved."),
+        actions: [
+          TextButton(child: const Text("Keep editing"), onPressed: () => Navigator.pop(dialogContext, false)),
+          TextButton(child: const Text("Discard"), onPressed: () => Navigator.pop(dialogContext, true)),
+        ],
+      ),
+    );
+    if (discard == true && mounted) Navigator.pop(context);
+  }
 
   Future<void> _save() async {
     final plan = _current;
@@ -283,17 +299,28 @@ class _HeatingZonesEditPageState extends State<HeatingZonesEditPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text("Heating plan"),
-        actions: [TextButton(onPressed: _current == null ? null : _save, child: const Text("Save"))],
-      ),
-      body: ListView(
-        padding: const EdgeInsets.all(Spacing.md),
-        children: [
-          HeatingZoneEditor(
-              initial: widget.initial, thermostats: widget.thermostats, onChanged: (p) => setState(() => _current = p))
-        ],
+    return PopScope(
+      canPop: !_changed,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _leave();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text("Heating plan"),
+          actions: [TextButton(onPressed: _current == null ? null : _save, child: const Text("Save"))],
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(Spacing.md),
+          children: [
+            HeatingZoneEditor(
+                initial: widget.initial,
+                thermostats: widget.thermostats,
+                onChanged: (p) => setState(() {
+                      _current = p;
+                      _changed = true;
+                    }))
+          ],
+        ),
       ),
     );
   }

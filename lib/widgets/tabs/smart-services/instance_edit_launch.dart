@@ -21,6 +21,7 @@ import 'package:mobile_app/models/content_variable.dart';
 import 'package:mobile_app/services/smart_service.dart';
 import 'package:mobile_app/widgets/shared/app_bar.dart';
 import 'package:mobile_app/widgets/shared/multi_select_field.dart';
+import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_editor.dart' show heatingRestartNote;
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_model.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_zone_editor.dart';
 
@@ -95,6 +96,7 @@ class _SmartServicesReleaseLaunchState extends State<SmartServicesReleaseLaunch>
     }
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(p.label),
+      if (widget.instance != null) Text(heatingRestartNote, style: Theme.of(context).textTheme.bodySmall),
       HeatingZoneEditor(
         key: ValueKey("heating-${p.id}"),
         initial: plan,
