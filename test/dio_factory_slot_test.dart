@@ -85,6 +85,20 @@ void main() {
         reason: "B asks the backend, which no longer answers");
   });
 
+  test("clearing the update check's cache leaves the legacy slot's cache",
+      () async {
+    const path = '/update-check-cache-test';
+    backend.serveJson('GET', path, 200, {'v': 1});
+    final dio =
+        await DioFactory.create(DioConfig.cached365, slot: AccountSlots.legacy);
+    await dio.get<dynamic>('https://localhost$path');
+    backend.stopServing('GET', path);
+
+    await (await CacheHelper.updateCheckStore()).clean();
+
+    expect((await dio.get<dynamic>('https://localhost$path')).data, {'v': 1});
+  });
+
   test("the legacy slot keeps the cache an installation from before slots has",
       () async {
     const path = '/legacy-cache-test';
