@@ -100,6 +100,12 @@ class CacheHelper {
           await getCacheFile(customSuffix: AccountSlots.httpCacheSuffix(slot)),
           hiveBoxName: AccountSlots.httpCacheBox(slot));
 
+  /// The cache of the update check. Under the default box name Hive would hand
+  /// it the legacy slot's open HTTP cache, and its `clean()` would empty that.
+  static Future<HiveCacheStore> updateCheckStore() async => HiveCacheStore(
+      await getCacheFile(customSuffix: "_appUpdater_"),
+      hiveBoxName: 'dio_cache_app_updater');
+
   /// [keepMetadata] spares the metadata byte cache, for a caller that fetches
   /// it fresh right after and needs the stored copies if that fails. Clears
   /// the caches of [slot] and [db], by default those in use at the call.
