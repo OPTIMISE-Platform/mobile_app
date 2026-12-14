@@ -22,6 +22,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/models/device_command_response.dart';
 import 'package:mobile_app/models/device_instance.dart';
 import 'package:mobile_app/models/device_type.dart';
+import 'package:mobile_app/theme.dart';
+import 'package:mobile_app/widgets/tabs/dashboard/dashboard.dart' show heightUnit;
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/base.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/heating_schedule.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/shared/widget_info.dart';
@@ -349,37 +351,68 @@ void main() {
 
     // One test, one load: later loads in the same file may never get their answers (docs/testing.md).
     test("the batch asks for the four values in Celsius, percent and Boolean", () async {
-      final w = await refreshed();
+      await refreshed();
       final sent = (json.decode(backend.requests.singleWhere((r) => r.method == "POST").data as String) as List).cast<Map<String, dynamic>>();
       expect(sent.map((c) => c["aspect_id"]), [heatingAirAspectId, heatingTargetAspectId, "urn:infai:ses:aspect:device", heatingHeatingAspectId]);
       expect(sent.map((c) => c["characteristic_id"]),
           [heatingCelsiusCharacteristicId, heatingCelsiusCharacteristicId, heatingPercentCharacteristicId, heatingBooleanCharacteristicId]);
       expect(sent.every((c) => c["device_id"] == ct && c["service_id"] == "s"), isTrue);
       expect(backend.requests.singleWhere((r) => r.method == "POST").uri.queryParameters["prefer_event_value"], "true");
-      expect(w.height, 13 + 1 + 1); // legacy plan: week open, battery line, manual pill
     });
 
-    testWidgets("measured temperature, target, battery, manual pill, status and week toggle", (tester) async {
+    testWidgets("the zone row says what the room does, and its details open and close", (tester) async {
       final w = await tester.runAsync(refreshed) as SmSeHeatingSchedule;
       await mount(tester, w);
       expect(find.text("19.5 °C"), findsOneWidget);
-      expect(find.text("target 21 °C"), findsOneWidget);
-      expect(find.text("Window 12 %"), findsOneWidget);
-      // The title of the instance is also "Heating", so the pill is found by its icon.
-      final flame = find.byIcon(Icons.local_fire_department);
-      expect(flame, findsOneWidget);
-      expect(find.descendant(of: find.ancestor(of: flame, matching: find.byType(Row)).first, matching: find.text("Heating")), findsOneWidget);
-      expect(find.text("Manual 24 °C"), findsOneWidget);
-      expect(find.text("Running"), findsOneWidget);
+      expect(find.byIcon(Icons.local_fire_department), findsOneWidget);
+      expect(find.text("Heating to 24 °C"), findsOneWidget);
+      expect(find.text("Set by hand"), findsOneWidget);
+      expect(find.text("Window battery 12 %"), findsOneWidget);
+      expect(find.text("On"), findsOneWidget);
+      // A single zone starts open.
+      expect(find.text("Plan now"), findsOneWidget);
+      expect(find.text("19.5 °C, set to 24 °C"), findsOneWidget);
       expect(find.text("Today"), findsOneWidget);
       expect(find.text("Mon"), findsOneWidget);
 
+      double content() => tester.getSize(find.byKey(const ValueKey("heating-content"))).height + 2 * Spacing.md;
+      expect(content(), lessThanOrEqualTo(w.height * heightUnit));
+
       final open = w.height;
-      await tester.tap(find.bySemanticsLabel("Hide week"));
+      await tester.tap(find.bySemanticsLabel(RegExp("^Hide details")));
       await tester.pump();
       expect(find.text("Mon"), findsNothing);
+      expect(find.text("Plan now"), findsNothing);
+      expect(find.text("Heating to 24 °C"), findsOneWidget);
       expect(w.height, lessThan(open));
-      expect(find.bySemanticsLabel("Show week"), findsOneWidget);
+      expect(content(), lessThanOrEqualTo(w.height * heightUnit));
+      expect(find.bySemanticsLabel(RegExp("^Show details")), findsOneWidget);
+    });
+
+    testWidgets("the content fits its height with a large system font", (tester) async {
+      final w = await tester.runAsync(refreshed) as SmSeHeatingSchedule;
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await mount(tester, w);
+      expect(tester.getSize(find.byKey(const ValueKey("heating-content"))).height + 2 * Spacing.md,
+          lessThanOrEqualTo(w.height * heightUnit));
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group("zone sentence", () {
+    const manual = HeatingOverride(24, null);
+    test("names heating, a reached target, an open target and a missing reading", () {
+      expect(heatingZoneSentence(room: 19.5, planned: 21, manual: manual, heating: true), (HeatingZoneState.heating, "Heating to 24 °C"));
+      expect(heatingZoneSentence(room: 20.6, planned: 21, manual: null, heating: false), (HeatingZoneState.reached, "Target 21 °C reached"));
+      expect(heatingZoneSentence(room: 19, planned: 17, manual: null, heating: false), (HeatingZoneState.idle, "Target 17 °C"));
+      expect(heatingZoneSentence(room: null, planned: 22, manual: manual, heating: true), (HeatingZoneState.unknown, "No room temperature, plan 22 °C"));
+    });
+
+    test("a manual change names when the plan takes over again", () {
+      final now = _berlin(6, 12, 0);
+      expect(heatingManualLine(now, HeatingOverride(24, _berlin(6, 20, 0))), "Set by hand, back to plan at 20:00");
+      expect(heatingManualLine(now, const HeatingOverride(null, null)), "Thermostats set by hand");
     });
   });
 }

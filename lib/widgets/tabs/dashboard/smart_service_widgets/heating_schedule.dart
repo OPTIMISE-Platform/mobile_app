@@ -14,7 +14,7 @@
  *  limitations under the License.
  */
 
-// Dashboard widget of the Heizungssteuerung: per zone the measured and planned temperature, next switch point, today and the week.
+// Dashboard widget of the Heizungssteuerung: one row per zone that says what the room does, with the details and the week behind a tap.
 
 import 'dart:async';
 
@@ -45,21 +45,47 @@ import 'package:mobile_app/widgets/tabs/smart-services/instance_parameters.dart'
 /// How often the thermostat values are read again; the plan is read on load only.
 const heatingValuesInterval = Duration(minutes: 5);
 
+/// What a zone does right now, for the icon of its row.
+enum HeatingZoneState { heating, reached, idle, unknown }
+
+/// The sentence of a zone row. The target is the set point someone chose by hand, else the plan.
+(HeatingZoneState, String) heatingZoneSentence(
+    {required double? room, required double planned, required HeatingOverride? manual, required bool heating}) {
+  final target = formatHeatingTemperature(manual?.temperature ?? planned);
+  if (room == null) return (HeatingZoneState.unknown, "No room temperature, plan ${formatHeatingTemperature(planned)}");
+  if (heating) return (HeatingZoneState.heating, "Heating to $target");
+  if ((room - (manual?.temperature ?? planned)).abs() <= 0.5) return (HeatingZoneState.reached, "Target $target reached");
+  return (HeatingZoneState.idle, "Target $target");
+}
+
+/// "Set by hand, back to plan at 22:00"; the set points are named in the details when they differ.
+String heatingManualLine(DateTime now, HeatingOverride o) =>
+    "${o.temperature == null ? "Thermostats set by hand" : "Set by hand"}${o.until == null ? "" : ", back to plan at ${heatingClockText(now, o.until!)}"}";
+
+/// A line below the sentence of a zone.
+typedef _Line = ({IconData? icon, String text, bool warn});
+
 class SmSeHeatingSchedule extends SmartServiceModuleWidget {
   static const _messageUnits = 3.0;
 
-  // Pixel heights of the parts of the body; [height] adds them up to grid units.
-  static const _framePx = 100.0; // padding, header row, legend and edit row
-  static const _namedHeaderPx = 36.0;
-  static const _bigRowPx = 40.0;
-  static const _nextRowPx = 20.0;
-  static const _manualPx = 32.0; // the status row with the manual and warm-up pills
-  static const _warmupLinePx = 20.0;
-  static const _batteryPx = 20.0;
-  static const _gapPx = 8.0;
+  // Pixel heights of the parts of the body; [height] adds them up to grid units. Heights of text
+  // are for the unscaled font and grow with the text scale of the last build.
+  static const _framePx = 2 * Spacing.md + 4.0;
+  static const _headerPx = 40.0;
+  static const _legendPx = 20.0;
+  static const _zonePadPx = 2 * Spacing.sm + 1;
+  static const _namePx = 22.0;
+  static const _sentencePx = 38.0;
+  static const _linePx = 18.0;
+  static const _stripPx = 14.0;
+  static const _detailPx = 20.0;
   static const _axisPx = 16.0;
   static const _dayRowPx = 22.0;
-  static const _toggleRowPx = 32.0;
+
+  /// Day labels and axis grow only this far, so the bars keep their room.
+  static const _chartTextScale = 1.3;
+
+  double _textScale = 1;
 
   SmartServiceInstance? _instance;
   HeatingPlan? _plan;
@@ -82,8 +108,8 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
   List<DeviceCommand>? _commands;
   List<(String, HeatingValueKind)> _asked = const [];
 
-  /// Zones whose week the user opened or closed, by zone name; the default depends on the zone count.
-  final Map<String, bool> _weekOpen = {};
+  /// Zones whose details the user opened or closed, by zone name; a single zone starts open.
+  final Map<String, bool> _open = {};
 
   DashboardState? _dashboard;
   Timer? _valuesTimer;
@@ -99,7 +125,29 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
     _warmup = HeatingWarmupConfig.from(data);
   }
 
-  bool _weekExpanded(HeatingZone zone) => _weekOpen[zone.name] ?? _zones!.length == 1;
+  bool _expanded(HeatingZone zone) => _open[zone.name] ?? _zones!.length == 1;
+
+  /// The lines below the sentence of [zone]: what deviates from the plan or is missing, else the next switch.
+  List<_Line> _lines(HeatingZone zone, DateTime now) {
+    final manual = _override(zone, now);
+    final next = zone.schedule.nextSwitch(now);
+    final status = _warmupStatus(zone, now), warmupNext = _warmupNextLine(zone, now), learning = _warmupLearning(zone);
+    return [
+      if (manual != null)
+        (icon: Icons.pan_tool_alt, text: heatingManualLine(now, manual), warn: false)
+      else if (next != null)
+        (icon: null, text: heatingNextLine(now, next), warn: false),
+      if (status != null) (icon: Icons.trending_up, text: status, warn: false),
+      if (warmupNext != null) (icon: null, text: warmupNext, warn: false),
+      if (learning != null) (icon: null, text: learning, warn: false),
+      for (final (t, level) in heatingLowBatteries(zone.thermostats, _values))
+        (icon: Icons.battery_alert, text: "${t.label} battery ${level.round()} %", warn: true),
+    ];
+  }
+
+  /// "Plan now", "Next" when the plan changes, and one row per thermostat.
+  int _detailRows(HeatingZone zone, DateTime now) =>
+      1 + (zone.schedule.nextSwitch(now) == null ? 0 : 1) + zone.thermostats.length;
 
   HeatingOverride? _override(HeatingZone zone, DateTime now) {
     final targets = [for (final t in zone.thermostats) ?_values[t.id]?.target];
@@ -133,25 +181,26 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
     final zones = _zones;
     if (zones == null) return _plan == null ? _messageUnits : _messageUnits + 1;
     final now = DateTime.now().toUtc();
-    var px = _framePx;
+    final chart = _textScale.clamp(1.0, _chartTextScale);
+    var px = _framePx + _headerPx + _legendPx * _textScale;
     for (final zone in zones) {
-      px += _bigRowPx + _nextRowPx + _gapPx + _axisPx + _dayRowPx + _toggleRowPx + _gapPx;
-      if (!_plan!.legacy) px += _namedHeaderPx;
-      if (heatingLowBatteries(zone.thermostats, _values).isNotEmpty) px += _batteryPx;
-      final status = _warmupStatus(zone, now) != null;
-      if (_override(zone, now) != null || status) px += _manualPx;
-      if (_override(zone, now) != null && status) px += _manualPx;
-      if (_warmupNextLine(zone, now) != null) px += _warmupLinePx;
-      if (_warmupLearning(zone) != null) px += _warmupLinePx;
-      if (_weekExpanded(zone)) px += 7 * _dayRowPx;
+      var text = _sentencePx + _lines(zone, now).length * _linePx;
+      if (!_plan!.legacy) text += _namePx;
+      px += _zonePadPx + _stripPx;
+      if (_expanded(zone)) {
+        text += _detailRows(zone, now) * _detailPx;
+        px += 2 * Spacing.sm + (_axisPx + 8 * _dayRowPx) * chart;
+      }
+      px += text * _textScale;
     }
-    if (_stationLine() != null) px += _warmupLinePx;
+    if (_stationLine() != null) px += _linePx * _textScale;
     return (px / heightUnit).ceilToDouble();
   }
 
   @override
   Widget buildInternal(BuildContext context, bool parentFlexible) {
     _dashboard = context.findAncestorStateOfType<DashboardState>();
+    _textScale = MediaQuery.textScalerOf(context).scale(100) / 100;
     _ensureValuesTimer();
     final w = _HeatingBody(module: this);
     return parentFlexible ? Expanded(child: w) : w;
@@ -297,6 +346,7 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
     if (plan == null || instance == null) return;
     try {
       await saveHeatingPlan(instance, plan);
+      Toast.showToastNoContext("Heating plan saved. The heating control restarts.");
     } catch (e, s) {
       ErrorReporter.log("Could not save the heating plan", e, s);
       Toast.showToastNoContext(_describe(e, "save the heating plan"));
@@ -319,9 +369,9 @@ class _HeatingBodyState extends State<_HeatingBody> {
   SmSeHeatingSchedule get m => widget.module;
 
   /// The height follows the toggle, so the dashboard has to lay out again.
-  void _toggleWeek(HeatingZone zone) {
+  void _toggle(HeatingZone zone) {
     final dashboard = context.findAncestorStateOfType<DashboardState>();
-    setState(() => m._weekOpen[zone.name] = !m._weekExpanded(zone));
+    setState(() => m._open[zone.name] = !m._expanded(zone));
     dashboard?.redraw();
   }
 
@@ -338,70 +388,44 @@ class _HeatingBodyState extends State<_HeatingBody> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(m._error ?? "No heating plan loaded."),
             if (m._raw != null) Text(m._raw!, style: theme.textTheme.bodySmall),
-            if (plan != null) _editButton(context),
+            if (plan != null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(icon: const Icon(Icons.edit), label: const Text("Edit plan"), onPressed: () => m._edit(context)),
+              ),
           ]),
         ),
       );
     }
 
     final now = DateTime.now().toUtc();
+    final small = theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
     return Padding(
       padding: const EdgeInsets.all(Spacing.md),
       child: SingleChildScrollView(
         physics: const NeverScrollableScrollPhysics(),
         child: Column(
+          key: const ValueKey("heating-content"),
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(children: [
-              Expanded(child: Text(m._instance?.name ?? "Heating", style: theme.textTheme.titleSmall)),
-              if (m._instance != null) _statusPill(context, m._instance!),
-            ]),
-            const SizedBox(height: Spacing.xxs),
-            for (final zone in zones) _zoneBlock(context, zone, now, named: !plan.legacy),
-            if (m._stationLine() != null)
-              SizedBox(
-                height: SmSeHeatingSchedule._warmupLinePx,
-                child: Text(m._stationLine()!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
-              ),
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [_legend(context), _editButton(context)],
+            SizedBox(
+              height: SmSeHeatingSchedule._headerPx,
+              child: Row(children: [
+                Expanded(
+                  child: Text(m._instance?.name ?? "Heating",
+                      maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.titleSmall),
+                ),
+                if (m._instance != null) Flexible(child: _status(context, m._instance!)),
+                IconButton(tooltip: "Edit plan", icon: const Icon(Icons.edit), onPressed: () => m._edit(context)),
+              ]),
             ),
+            for (final zone in zones) _zoneBlock(context, zone, now, named: !plan.legacy),
+            if (m._stationLine() != null) Text(m._stationLine()!, maxLines: 1, overflow: TextOverflow.ellipsis, style: small),
+            Align(alignment: Alignment.centerLeft, child: _legend(context)),
           ],
         ),
       ),
     );
-  }
-
-  Widget _editButton(BuildContext context) => Align(
-        alignment: Alignment.centerRight,
-        child: TextButton.icon(
-          icon: const Icon(Icons.edit),
-          label: const Text("Edit plan"),
-          onPressed: () => m._edit(context),
-        ),
-      );
-
-  /// A pill in a colour of the theme; [tooltip] carries the full text of a shortened one.
-  Widget _pill(BuildContext context, String text, Color color, {String? tooltip, IconData? icon}) {
-    final theme = Theme.of(context);
-    Widget pill = Container(
-      constraints: const BoxConstraints(maxWidth: 220),
-      padding: const EdgeInsets.symmetric(horizontal: Spacing.sm, vertical: Spacing.xxs),
-      decoration: BoxDecoration(color: color.withValues(alpha: 0.15), borderRadius: BorderRadius.circular(12)),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        if (icon != null) ...[Icon(icon, size: 14, color: color), const SizedBox(width: Spacing.xxs)],
-        Flexible(
-          child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.labelMedium?.copyWith(color: color)),
-        ),
-      ]),
-    );
-    if (tooltip != null) pill = Tooltip(message: tooltip, triggerMode: TooltipTriggerMode.tap, child: pill);
-    return pill;
   }
 
   Color _success(BuildContext context) =>
@@ -410,14 +434,26 @@ class _HeatingBodyState extends State<_HeatingBody> {
   Color _warn(BuildContext context) =>
       Theme.of(context).extension<AppColors>()?.warn ?? Theme.of(context).colorScheme.tertiary;
 
-  Widget _statusPill(BuildContext context, SmartServiceInstance instance) {
-    final scheme = Theme.of(context).colorScheme;
+  /// Icon and word, so the state does not hang on the colour alone.
+  Widget _status(BuildContext context, SmartServiceInstance instance) {
+    final theme = Theme.of(context);
     final error = instance.error;
-    if (error != null && error.isNotEmpty) {
-      return _pill(context, error, Theme.of(context).extension<AppColors>()?.error ?? scheme.error, tooltip: error);
-    }
-    if (!instance.ready) return _pill(context, "Starting", scheme.onSurfaceVariant);
-    return _pill(context, "Running", _success(context));
+    final (icon, text, color) = error != null && error.isNotEmpty
+        ? (Icons.error_outline, error, theme.extension<AppColors>()?.error ?? theme.colorScheme.error)
+        : !instance.ready
+            ? (Icons.hourglass_empty, "Starting", theme.colorScheme.onSurfaceVariant)
+            : (Icons.check_circle_outline, "On", _success(context));
+    return Tooltip(
+      message: text,
+      triggerMode: TooltipTriggerMode.tap,
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(icon, size: 16, color: color),
+        const SizedBox(width: Spacing.xxs),
+        Flexible(
+          child: Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.labelMedium?.copyWith(color: color)),
+        ),
+      ]),
+    );
   }
 
   Widget _legend(BuildContext context) {
@@ -438,105 +474,121 @@ class _HeatingBodyState extends State<_HeatingBody> {
     ]);
   }
 
-  /// A legacy plan has one unnamed zone and shows no zone header.
+  /// A legacy plan has one unnamed zone and shows no zone name.
   Widget _zoneBlock(BuildContext context, HeatingZone zone, DateTime now, {required bool named}) {
     final theme = Theme.of(context);
-    final next = zone.schedule.nextSwitch(now);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    final small = theme.textTheme.bodySmall;
     final planned = zone.schedule.target(now);
     final room = heatingMeanRoom([for (final t in zone.thermostats) m._values[t.id]?.room]);
-    final low = heatingLowBatteries(zone.thermostats, m._values);
-    final heating = heatingZoneHeating(zone.thermostats, m._values);
-    final manual = m._override(zone, now);
-    final expanded = m._weekExpanded(zone);
-    final warmupStatus = m._warmupStatus(zone, now);
-    final warmupNext = m._warmupNextLine(zone, now);
-    final warmupLearning = m._warmupLearning(zone);
+    final (state, sentence) = heatingZoneSentence(
+        room: room, planned: planned, manual: m._override(zone, now), heating: heatingZoneHeating(zone.thermostats, m._values));
+    final (icon, color) = switch (state) {
+      HeatingZoneState.heating => (Icons.local_fire_department, _warn(context)),
+      HeatingZoneState.reached => (Icons.check, _success(context)),
+      HeatingZoneState.idle => (Icons.thermostat, muted),
+      HeatingZoneState.unknown => (Icons.warning_amber, _warn(context)),
+    };
+    final expanded = m._expanded(zone);
+    final today = heatingLocalTime(now);
     final hatches = m._warmup == null ? null : m._warmupRow(zone)?.windows;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (named) ...[
-          Text(zone.name, style: theme.textTheme.titleSmall),
-          Text(zone.thermostats.map((t) => t.label).join(", "),
-              maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
-        ],
-        if (low.isNotEmpty)
-          Wrap(spacing: Spacing.sm, children: [
-            for (final (t, level) in low)
-              Row(mainAxisSize: MainAxisSize.min, children: [
-                Icon(Icons.battery_alert, size: 16, color: _warn(context)),
-                const SizedBox(width: Spacing.xxs),
-                Text("${t.label} ${level.round()} %", style: theme.textTheme.bodySmall?.copyWith(color: _warn(context))),
-              ]),
-          ]),
-        Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
-          Text(formatHeatingTemperature(room ?? planned), style: theme.textTheme.headlineMedium),
-          if (room != null) ...[
-            const SizedBox(width: Spacing.sm),
-            Text("target ${formatHeatingTemperature(planned)}", style: theme.textTheme.bodyMedium),
-          ],
-          if (heating) ...[
-            const SizedBox(width: Spacing.sm),
-            Flexible(child: _pill(context, "Heating", _warn(context), icon: Icons.local_fire_department)),
-          ],
+    final lightHatch = m._warmup?.mode == HeatingWarmupMode.show;
+    final chevron = Icon(expanded ? Icons.expand_less : Icons.expand_more, size: 20, color: muted);
+    final summary = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (named)
+        Row(children: [
+          Expanded(child: Text(zone.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.titleSmall)),
+          chevron,
         ]),
-        SizedBox(
-          height: 20,
-          child: next == null ? null : Text(_nextLine(now, next), style: theme.textTheme.bodyMedium),
-        ),
-        if (warmupNext != null) Text(warmupNext, style: theme.textTheme.bodyMedium),
-        if (warmupLearning != null) Text(warmupLearning, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
-        if (manual != null || warmupStatus != null)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(spacing: Spacing.sm, runSpacing: Spacing.xxs, children: [
-              if (warmupStatus != null)
-                _pill(context, warmupStatus, theme.colorScheme.primary, icon: Icons.trending_up, tooltip: warmupStatus),
-              if (manual != null) _pill(context, _manualText(now, manual), _warn(context), icon: Icons.pan_tool_alt),
-            ]),
+      Row(children: [
+        Text(room == null ? "–" : formatHeatingTemperature(room),
+            style: theme.textTheme.headlineSmall?.copyWith(color: room == null ? muted : null)),
+        const SizedBox(width: Spacing.sm),
+        Icon(icon, size: 18, color: color),
+        const SizedBox(width: Spacing.xxs),
+        Expanded(child: Text(sentence, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.textTheme.bodyMedium)),
+        if (!named) chevron,
+      ]),
+      for (final line in m._lines(zone, now))
+        Row(children: [
+          if (line.icon != null) ...[
+            Icon(line.icon, size: 14, color: line.warn ? _warn(context) : muted),
+            const SizedBox(width: Spacing.xxs),
+          ],
+          Expanded(
+            child: Text(line.text,
+                maxLines: 1, overflow: TextOverflow.ellipsis, style: small?.copyWith(color: line.warn ? _warn(context) : muted)),
           ),
-        // Room for the line about the heat-up time (SNRGY-3607).
-        const SizedBox(height: Spacing.sm),
-        _TimeOverview(
-          plan: zone.schedule,
-          now: now,
-          expanded: expanded,
-          warmupWindows: hatches ?? const [],
-          lightHatch: m._warmup?.mode == HeatingWarmupMode.show,
+        ]),
+      if (!expanded)
+        SizedBox(
+          height: SmSeHeatingSchedule._stripPx,
+          child: CustomPaint(
+            painter: _DayBarPainter(
+              segments: zone.schedule.segmentsOf(today.weekday - 1),
+              hatches: heatingWarmupHatches(hatches ?? const [], now, today.weekday - 1),
+              hatchAlpha: lightHatch ? 0.45 : 1,
+              base: theme.colorScheme.surfaceContainerHighest,
+              nowMinute: today.hour * 60 + today.minute,
+              nowColor: theme.colorScheme.onSurface,
+              labelColor: muted,
+              barHeight: 6,
+              showLabels: false,
+            ),
+          ),
+        )
+      else
+        const SizedBox(height: SmSeHeatingSchedule._stripPx),
+    ]);
+    return Container(
+      decoration: BoxDecoration(border: Border(top: BorderSide(color: theme.colorScheme.outlineVariant))),
+      padding: const EdgeInsets.symmetric(vertical: Spacing.sm),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Semantics(
+          button: true,
+          label: "${expanded ? "Hide" : "Show"} details${named ? " of ${zone.name}" : ""}",
+          child: InkWell(onTap: () => _toggle(zone), child: summary),
         ),
-        _weekToggle(context, zone, expanded),
-        const SizedBox(height: Spacing.sm),
-      ],
+        if (expanded) ...[
+          for (final (label, value) in _details(zone, now, planned))
+            Row(children: [
+              Expanded(child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: small?.copyWith(color: muted))),
+              const SizedBox(width: Spacing.sm),
+              Text(value, style: small),
+            ]),
+          const SizedBox(height: Spacing.sm),
+          MediaQuery.withClampedTextScaling(
+            maxScaleFactor: SmSeHeatingSchedule._chartTextScale,
+            child: _TimeOverview(plan: zone.schedule, now: now, expanded: true, warmupWindows: hatches ?? const [], lightHatch: lightHatch),
+          ),
+          const SizedBox(height: Spacing.sm),
+        ],
+      ]),
     );
   }
 
-  Widget _weekToggle(BuildContext context, HeatingZone zone, bool expanded) => Semantics(
-        button: true,
-        label: expanded ? "Hide week" : "Show week",
-        excludeSemantics: true,
-        child: InkWell(
-          onTap: () => _toggleWeek(zone),
-          child: SizedBox(
-            height: 32,
-            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Text("Week", style: Theme.of(context).textTheme.labelMedium),
-              Icon(expanded ? Icons.expand_less : Icons.expand_more),
-            ]),
-          ),
+  /// The plan, its next switch and what each thermostat measures and is set to; a missing value is named.
+  List<(String, String)> _details(HeatingZone zone, DateTime now, double planned) {
+    final next = zone.schedule.nextSwitch(now);
+    return [
+      ("Plan now", formatHeatingTemperature(planned)),
+      if (next != null) ("Next", "${formatHeatingTemperature(next.temperature)} at ${heatingClockText(now, next.at)}"),
+      for (final t in zone.thermostats)
+        (
+          t.label,
+          [
+            switch (m._values[t.id]?.room) { final r? => formatHeatingTemperature(r), null => "no temperature" },
+            if (m._values[t.id]?.target case final target?) "set to ${formatHeatingTemperature(target)}",
+          ].join(", ")
         ),
-      );
-
-  /// "17 °C from 20:00, in 3 h 10 min", with the weekday when the switch is not today.
-  static String _nextLine(DateTime now, HeatingSwitch next) {
-    final countdown = heatingCountdown(next.at.difference(now));
-    return "${formatHeatingTemperature(next.temperature)} from ${heatingClockText(now, next.at)}${countdown == null ? "" : ", $countdown"}";
+    ];
   }
+}
 
-  static String _manualText(DateTime now, HeatingOverride o) {
-    final temperature = o.temperature == null ? "" : " ${formatHeatingTemperature(o.temperature!)}";
-    final until = o.until == null ? "" : " until ${heatingClockText(now, o.until!)}";
-    return "Manual$temperature$until";
-  }
+/// "17 °C from 20:00, in 3 h 10 min", with the weekday when the switch is not today.
+String heatingNextLine(DateTime now, HeatingSwitch next) {
+  final countdown = heatingCountdown(next.at.difference(now));
+  return "${formatHeatingTemperature(next.temperature)} from ${heatingClockText(now, next.at)}${countdown == null ? "" : ", $countdown"}";
 }
 
 /// The row of today and, below it when [expanded], the seven days of the week.
@@ -564,12 +616,15 @@ class _TimeOverview extends StatelessWidget {
     final today = local.weekday - 1;
     final nowMinute = local.hour * 60 + local.minute;
     final base = theme.colorScheme.surfaceContainerHighest;
+    final scale = MediaQuery.textScalerOf(context).scale(100) / 100;
     Widget dayRow(String label, int d, {required bool labels, bool strong = false}) => SizedBox(
-          height: 22,
+          height: SmSeHeatingSchedule._dayRowPx * scale,
           child: Row(children: [
             SizedBox(
               width: _labelWidth,
               child: Text(label,
+                  maxLines: 1,
+                  softWrap: false,
                   style: theme.textTheme.labelMedium?.copyWith(fontWeight: strong ? FontWeight.bold : FontWeight.normal)),
             ),
             Expanded(
@@ -595,7 +650,7 @@ class _TimeOverview extends StatelessWidget {
         const SizedBox(width: _labelWidth),
         Expanded(
           child: SizedBox(
-            height: 16,
+            height: SmSeHeatingSchedule._axisPx * scale,
             child: Stack(children: [
               for (final h in const [0, 6, 12, 18, 24])
                 Align(alignment: Alignment(-1 + 2 * h / 24, 0), child: Text("$h", style: theme.textTheme.labelSmall)),
@@ -609,7 +664,7 @@ class _TimeOverview extends StatelessWidget {
     ]);
   }
 
-  static const _labelWidth = 44.0;
+  static const _labelWidth = 48.0;
 }
 
 class _DayBarPainter extends CustomPainter {

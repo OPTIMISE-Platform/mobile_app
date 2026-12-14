@@ -19,6 +19,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_app/services/smart_service.dart';
+import 'package:mobile_app/theme.dart';
+import 'package:mobile_app/widgets/tabs/dashboard/dashboard.dart' show heightUnit;
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/base.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/heating_schedule.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/shared/widget_info.dart';
@@ -185,7 +187,7 @@ void main() {
   test("the widget grows with the zones that have a thermostat", () async {
     backend.serveJson("GET", "$_repo/instances/inst-1", 200, _instance(schedule: _zonePlan, thermostats: _twoThermostats));
     // several zones start with the week collapsed
-    expect((await refreshed()).height, 15);
+    expect((await refreshed()).height, 9);
 
     // the rest zone has no thermostat left: it is not shown, and the single zone shows its week
     backend.serveJson("GET", "$_repo/instances/inst-1", 200, _instance(schedule: _zonePlan));
@@ -198,7 +200,11 @@ void main() {
   });
 }
 
-// The widget body with zones: one block per zone, with its name and thermostats.
+/// The content must not be taller than the height the widget reports to the dashboard.
+void _expectFits(WidgetTester tester, SmSeHeatingSchedule w) => expect(
+    tester.getSize(find.byKey(const ValueKey("heating-content"))).height + 2 * Spacing.md, lessThanOrEqualTo(w.height * heightUnit));
+
+// The widget body with zones: one row per zone, its thermostats and week behind a tap.
 void zoneLayout() {
   for (final scale in [1.0, 1.6]) {
     testWidgets("the zone body lays out at text scale $scale", (tester) async {
@@ -219,12 +225,21 @@ void zoneLayout() {
       ));
       expect(tester.takeException(), isNull);
       expect(find.text("Bad"), findsOneWidget);
-      expect(find.text("Bathroom"), findsOneWidget);
       expect(find.text("Rest"), findsOneWidget);
-      expect(find.text("CT Thermostat"), findsOneWidget);
-      expect(find.text("Edit plan"), findsOneWidget);
-      expect(find.text("Today"), findsNWidgets(2));
-      expect(find.text("Mon"), findsNothing);
+      expect(find.byTooltip("Edit plan"), findsOneWidget);
+      // Several zones start closed: no thermostats, no week.
+      expect(find.text("Bathroom"), findsNothing);
+      expect(find.text("Today"), findsNothing);
+      _expectFits(tester, w);
+
+      await tester.tap(find.text("Bad"));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text("Bathroom"), findsOneWidget);
+      expect(find.text("CT Thermostat"), findsNothing);
+      expect(find.text("Today"), findsOneWidget);
+      expect(find.text("Mon"), findsOneWidget);
+      _expectFits(tester, w);
     });
   }
 }
@@ -268,8 +283,9 @@ void bodyLayout() {
         home: Scaffold(body: Builder(builder: (context) => w.build(context, false))),
       ));
       expect(tester.takeException(), isNull);
-      expect(find.text("Edit plan"), findsOneWidget);
+      expect(find.byTooltip("Edit plan"), findsOneWidget);
       expect(find.text("Mon"), findsOneWidget);
+      _expectFits(tester, w);
     });
   }
 }
