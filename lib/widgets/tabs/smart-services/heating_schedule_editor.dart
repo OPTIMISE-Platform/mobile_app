@@ -35,6 +35,26 @@ double heatingMove(double value, int direction, double step) =>
 
 String formatHeatingTemperature(double t) => t == t.roundToDouble() ? "${t.toInt()} °C" : "$t °C";
 
+/// "Mon to Fri", "Sat, Sun", "Mon to Wed, Fri" or "Every day"; runs of three days and more are joined.
+String heatingDaysText(Iterable<int> days) {
+  final sorted = days.toSet().toList()..sort();
+  if (sorted.length == 7) return "Every day";
+  final parts = <String>[];
+  for (var i = 0; i < sorted.length;) {
+    var j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] == sorted[j] + 1) {
+      j++;
+    }
+    if (j - i >= 2) {
+      parts.add("${heatingDayNames[sorted[i]]} to ${heatingDayNames[sorted[j]]}");
+    } else {
+      parts.addAll([for (var k = i; k <= j; k++) heatingDayNames[sorted[k]]]);
+    }
+    i = j + 1;
+  }
+  return parts.isEmpty ? "No day" : parts.join(", ");
+}
+
 /// What the editor holds for one window while the user edits it.
 class _Row {
   final Set<int> days;
@@ -42,7 +62,12 @@ class _Row {
   double temperature;
   bool allDay;
 
-  _Row(this.days, this.from, this.to, this.temperature, this.allDay);
+  /// Whether the row shows its controls; a stored window starts as its summary line.
+  bool open;
+
+  _Row(this.days, this.from, this.to, this.temperature, this.allDay, {this.open = false});
+
+  String get summary => "${heatingDaysText(days)} · ${allDay ? "All day" : "${formatHeatingMinutes(from)}–${formatHeatingMinutes(to)}"}";
 
   factory _Row.of(HeatingWindow w) => _Row({...w.weekdays}, w.from, w.to, w.temperature, w.allDay);
 
@@ -52,7 +77,7 @@ class _Row {
   /// The same times and temperature for the weekdays this row leaves out, or for the same ones when it has all seven.
   _Row copyForOtherDays() {
     final others = {for (var d = 0; d < 7; d++) if (!days.contains(d)) d};
-    return _Row(others.isEmpty ? {...days} : others, from, to, temperature, allDay);
+    return _Row(others.isEmpty ? {...days} : others, from, to, temperature, allDay, open: true);
   }
 
   String? get problem {
@@ -135,7 +160,7 @@ class _HeatingScheduleEditorState extends State<HeatingScheduleEditor> {
             child: TextButton.icon(
               icon: const Icon(Icons.add),
               label: const Text("Add time window"),
-              onPressed: () => _changed(() => _rows.add(_Row({0, 1, 2, 3, 4}, 360, 480, 20, false))),
+              onPressed: () => _changed(() => _rows.add(_Row({0, 1, 2, 3, 4}, 360, 480, 20, false, open: true))),
             ),
           ),
           if (widget.showSetback) ...[
@@ -153,9 +178,11 @@ class _HeatingScheduleEditorState extends State<HeatingScheduleEditor> {
     );
   }
 
+  /// The summary line of a window with its actions; the controls show below it while the row is open or invalid.
   Widget _rowCard(BuildContext context, int i, _Row row) {
     final theme = Theme.of(context);
     final problem = row.problem;
+    final open = row.open || problem != null;
     final overlap = problem == null
         ? heatingOverlapDays(row.window, [for (final o in _rows) if (o != row && o.problem == null) o.window])
         : const <int>[];
@@ -164,23 +191,29 @@ class _HeatingScheduleEditorState extends State<HeatingScheduleEditor> {
       color: theme.colorScheme.surfaceContainerHigh,
       margin: const EdgeInsets.only(bottom: Spacing.sm),
       child: Padding(
-        padding: const EdgeInsets.all(Spacing.md),
+        padding: const EdgeInsets.fromLTRB(Spacing.md, Spacing.xxs, Spacing.xxs, Spacing.xxs),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Wrap(spacing: Spacing.xs, children: [
-              for (var d = 0; d < 7; d++)
-                FilterChip(
-                  label: Text(heatingDayNames[d]),
-                  selected: row.days.contains(d),
-                  onSelected: (on) => _changed(() => on ? row.days.add(d) : row.days.remove(d)),
-                ),
-            ]),
-            const SizedBox(height: Spacing.sm),
             Row(children: [
-              const Text("All day"),
-              Switch.adaptive(value: row.allDay, onChanged: (on) => _changed(() => row.allDay = on)),
-              const Spacer(),
+              Expanded(
+                child: Semantics(
+                  button: true,
+                  label: open ? "Close time window" : "Edit time window",
+                  child: InkWell(
+                    onTap: problem != null ? null : () => setState(() => row.open = !row.open),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: Spacing.sm),
+                      child: Row(children: [
+                        Expanded(child: Text(row.summary, style: theme.textTheme.bodyLarge)),
+                        const SizedBox(width: Spacing.sm),
+                        Text(formatHeatingTemperature(row.temperature), style: theme.textTheme.titleMedium),
+                        Icon(open ? Icons.expand_less : Icons.expand_more, color: theme.colorScheme.onSurfaceVariant),
+                      ]),
+                    ),
+                  ),
+                ),
+              ),
               IconButton(
                 tooltip: "Copy time window",
                 icon: const Icon(Icons.copy),
@@ -192,22 +225,40 @@ class _HeatingScheduleEditorState extends State<HeatingScheduleEditor> {
                 onPressed: () => _changed(() => _rows.removeAt(i)),
               ),
             ]),
-            if (!row.allDay)
-              Row(children: [
-                Expanded(child: _timeField("From", row.from, () => _pick(row, true))),
-                const SizedBox(width: Spacing.sm),
-                Expanded(child: _timeField("To", row.to, () => _pick(row, false))),
+            if (open) ...[
+              Wrap(spacing: Spacing.xs, children: [
+                for (var d = 0; d < 7; d++)
+                  FilterChip(
+                    label: Text(heatingDayNames[d]),
+                    selected: row.days.contains(d),
+                    onSelected: (on) => _changed(() => on ? row.days.add(d) : row.days.remove(d)),
+                  ),
               ]),
-            heatingStepper(
-              formatHeatingTemperature(row.temperature),
-              onMinus: row.temperature > heatingMinTemperature ? () => _changed(() => row.temperature = heatingMove(row.temperature, -1, _step)) : null,
-              onPlus: row.temperature < heatingMaxTemperature ? () => _changed(() => row.temperature = heatingMove(row.temperature, 1, _step)) : null,
-            ),
+              Row(children: [
+                const Text("All day"),
+                Switch.adaptive(value: row.allDay, onChanged: (on) => _changed(() => row.allDay = on)),
+              ]),
+              if (!row.allDay)
+                Padding(
+                  padding: const EdgeInsets.only(right: Spacing.sm),
+                  child: Row(children: [
+                    Expanded(child: _timeField("From", row.from, () => _pick(row, true))),
+                    const SizedBox(width: Spacing.sm),
+                    Expanded(child: _timeField("To", row.to, () => _pick(row, false))),
+                  ]),
+                ),
+              heatingStepper(
+                formatHeatingTemperature(row.temperature),
+                onMinus: row.temperature > heatingMinTemperature ? () => _changed(() => row.temperature = heatingMove(row.temperature, -1, _step)) : null,
+                onPlus: row.temperature < heatingMaxTemperature ? () => _changed(() => row.temperature = heatingMove(row.temperature, 1, _step)) : null,
+              ),
+            ],
             if (problem != null) Text(problem, style: TextStyle(color: theme.colorScheme.error)),
             if (problem == null && !row.allDay && row.from > row.to) Text("Ends the next day.", style: theme.textTheme.bodySmall),
             if (overlap.isNotEmpty)
-              Text("Overlaps another time window on ${overlap.map((d) => heatingDayNames[d]).join(", ")}. The warmer one applies.",
+              Text("Overlaps another time window on ${heatingDaysText(overlap)}. The warmer one applies.",
                   style: theme.textTheme.bodySmall),
+            if (problem != null || overlap.isNotEmpty || (!row.allDay && row.from > row.to)) const SizedBox(height: Spacing.sm),
           ],
         ),
       ),

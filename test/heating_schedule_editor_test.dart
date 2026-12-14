@@ -129,6 +129,8 @@ void main2() {
         ),
       ),
     ));
+    await tester.tap(find.text("15.6 °C")); // opens the window
+    await tester.pump();
     await tester.tap(find.byIcon(Icons.add).first);
     await tester.pump();
     expect(last!.windows.single.temperature, 16.0);

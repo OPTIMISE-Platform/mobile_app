@@ -48,6 +48,35 @@ void main() {
     return () => last;
   }
 
+  test("weekdays read as runs", () {
+    expect(heatingDaysText([0, 1, 2, 3, 4]), "Mon to Fri");
+    expect(heatingDaysText([6, 5]), "Sat, Sun");
+    expect(heatingDaysText([0, 1, 2, 4]), "Mon to Wed, Fri");
+    expect(heatingDaysText([0, 1, 2, 3, 4, 5, 6]), "Every day");
+    expect(heatingDaysText([]), "No day");
+  });
+
+  testWidgets("a stored window is one line until it is tapped, an invalid one stays open", (tester) async {
+    await pumpEditor(tester, [_w([0, 1, 2, 3, 4], 360, 480), _w([5, 6], 0, 0)]);
+    expect(find.text("Mon to Fri · 06:00–08:00"), findsOneWidget);
+    expect(find.text("Sat, Sun · All day"), findsOneWidget);
+    expect(find.text("20 °C"), findsNWidgets(2));
+    expect(find.byType(FilterChip), findsNothing);
+
+    await tester.tap(find.text("Mon to Fri · 06:00–08:00"));
+    await tester.pump();
+    expect(find.byType(FilterChip), findsNWidgets(7));
+
+    for (final day in ["Mon", "Tue", "Wed", "Thu", "Fri"]) {
+      await tester.tap(find.widgetWithText(FilterChip, day));
+    }
+    await tester.pump();
+    expect(find.text("Pick at least one weekday."), findsOneWidget);
+    await tester.tap(find.textContaining("No day"));
+    await tester.pump();
+    expect(find.byType(FilterChip), findsNWidgets(7), reason: "a window with a problem cannot be closed");
+  });
+
   testWidgets("a copy takes the times and temperature to the weekdays left out", (tester) async {
     final last = await pumpEditor(tester, [_w([0, 1, 2, 3, 4], 360, 480)]);
     await tester.tap(find.byTooltip("Copy time window"));
@@ -58,8 +87,8 @@ void main() {
   });
 
   testWidgets("overlapping windows and a window past midnight say so", (tester) async {
-    await pumpEditor(tester, [_w([0, 1], 360, 480), _w([1], 450, 600), _w([5], 1320, 60)]);
-    expect(find.text("Overlaps another time window on Tue. The warmer one applies."), findsNWidgets(2));
+    await pumpEditor(tester, [_w([0, 1, 2], 360, 480), _w([0, 1, 2, 4], 450, 600), _w([5], 1320, 60)]);
+    expect(find.text("Overlaps another time window on Mon to Wed. The warmer one applies."), findsNWidgets(2));
     expect(find.text("Ends the next day."), findsOneWidget);
   });
 
