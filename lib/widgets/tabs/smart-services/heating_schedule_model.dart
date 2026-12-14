@@ -74,6 +74,13 @@ class HeatingWindow {
   }
 }
 
+/// The weekdays (0 = Monday) on which [window] shares time with one of [others]. Where windows
+/// overlap the highest temperature applies.
+List<int> heatingOverlapDays(HeatingWindow window, Iterable<HeatingWindow> others) => [
+      for (var day = 0; day < 7; day++)
+        if (window._rangesOn(day).any((r) => others.any((o) => o._rangesOn(day).any((q) => r.$1 < q.$2 && q.$1 < r.$2)))) day
+    ];
+
 /// A stretch of one weekday with one temperature. [planned] is false for the
 /// stretches outside every window, which show the setback.
 class HeatingSegment {
