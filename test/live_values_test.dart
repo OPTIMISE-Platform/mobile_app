@@ -295,7 +295,7 @@ void main() {
       await Settings.setAccount('test-account');
       live.watch(cloudDevice);
       await pumpEventQueue();
-      expect(made.last.host, 'certconnector.senergy.infai.org');
+      expect(made.last.host, 'certconnector.senergy-platform.de');
       expect(made.last.port, 28888);
       expect(made.last.subscribed, {cloudTopic});
     });

@@ -26,6 +26,8 @@ class PlatformConfig {
     required this.liveMqttUrl,
     required this.logoAsset,
     String? logoAssetDark,
+    this.formerApiUrls = const [],
+    this.formerKeycloakUrls = const [],
   }) : logoAssetDark = logoAssetDark ?? logoAsset;
 
   /// Stored in the settings and part of the account key; never change it.
@@ -45,6 +47,17 @@ class PlatformConfig {
   final String logoAsset;
   final String logoAssetDark;
 
+  /// Addresses the platform had before. Sessions issued there are refreshed
+  /// and revoked there, and URLs the platform made then still point there.
+  final List<String> formerApiUrls;
+  final List<String> formerKeycloakUrls;
+
+  /// [apiUrl] and [formerApiUrls].
+  List<String> get knownApiUrls => [apiUrl, ...formerApiUrls];
+
+  /// [keycloakUrl] and [formerKeycloakUrls].
+  List<String> get knownKeycloakUrls => [keycloakUrl, ...formerKeycloakUrls];
+
   /// [apiUrl] without scheme and without the `api.` prefix, for display.
   String get host {
     final host = Uri.parse(apiUrl).host;
@@ -54,13 +67,15 @@ class PlatformConfig {
   static const optimise = PlatformConfig(
     id: 'optimise',
     name: 'OPTIMISE',
-    apiUrl: 'https://api.senergy.infai.org',
-    keycloakUrl: 'https://auth.senergy.infai.org',
+    apiUrl: 'https://api.senergy-platform.de',
+    keycloakUrl: 'https://auth.senergy-platform.de',
     realm: 'master',
     clientId: 'optimise_app',
-    liveMqttUrl: 'ssl://certconnector.senergy.infai.org:28888',
+    liveMqttUrl: 'ssl://certconnector.senergy-platform.de:28888',
     logoAsset: 'assets/platforms/optimise.svg',
     logoAssetDark: 'assets/platforms/optimise_dark.svg',
+    formerApiUrls: ['https://api.senergy.infai.org'],
+    formerKeycloakUrls: ['https://auth.senergy.infai.org'],
   );
 
   static const smartador = PlatformConfig(

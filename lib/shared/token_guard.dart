@@ -86,25 +86,44 @@ abstract final class TokenGuard {
 
   /// Whether a token of [platform] may go to [endpoint], a request to its
   /// auth server.
-  static bool allowsAuthCall(PlatformConfig platform, Uri endpoint) {
+  static bool allowsAuthCall(PlatformConfig platform, Uri endpoint) =>
+      authServerOf(platform, endpoint) != null;
+
+  /// The auth server of [platform] at the origin of [endpoint]: the configured
+  /// one, else one of [PlatformConfig.knownKeycloakUrls]. Null for any other
+  /// origin.
+  static String? authServerOf(PlatformConfig platform, Uri? endpoint) {
     final target = _originOf(endpoint);
-    try {
-      return target != null &&
-          target == _originOf(Uri.tryParse(Settings.getKeycloakUrl(platform) ?? ''));
-    } catch (_) {
-      return false;
+    if (target == null) return null;
+    for (final url in [
+      _configured(() => Settings.getKeycloakUrl(platform)),
+      ...platform.knownKeycloakUrls,
+    ]) {
+      if (url != null && _originOf(Uri.tryParse(url)) == target) return url;
     }
+    return null;
   }
 
+  /// The configured API and auth server of the platform, and the addresses it
+  /// has or had by default: URLs it made before a move still point there.
   static bool _allowed(String platformId, Uri uri) {
     final platform = PlatformConfig.byId(platformId);
     final target = _originOf(uri);
     if (platform == null || target == null) return false;
+    return [
+      _configured(() => Settings.getApiUrl(platform)),
+      _configured(() => Settings.getKeycloakUrl(platform)),
+      ...platform.knownApiUrls,
+      ...platform.knownKeycloakUrls,
+    ].any((url) => url != null && _originOf(Uri.tryParse(url)) == target);
+  }
+
+  /// Null when the settings cannot be read.
+  static String? _configured(String? Function() read) {
     try {
-      return [Settings.getApiUrl(platform), Settings.getKeycloakUrl(platform)]
-          .any((url) => _originOf(Uri.tryParse(url ?? '')) == target);
+      return read();
     } catch (_) {
-      return false;
+      return null;
     }
   }
 

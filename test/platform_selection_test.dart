@@ -196,7 +196,21 @@ void main() {
     expect(ApiAvailableService.isPlatformUri(
         Uri.parse("https://auth.smartador.com/x")), isTrue);
     expect(ApiAvailableService.isPlatformUri(
+        Uri.parse("https://api.senergy-platform.de/x")), isFalse);
+    expect(ApiAvailableService.isPlatformUri(
         Uri.parse("https://api.senergy.infai.org/x")), isFalse);
+  });
+
+  test("the outage check counts the former addresses of the platform",
+      () async {
+    await Settings.setAccount("sub-1");
+
+    expect(ApiAvailableService.isPlatformUri(
+        Uri.parse("https://api.senergy.infai.org/x")), isTrue);
+    expect(ApiAvailableService.isPlatformUri(
+        Uri.parse("https://auth.senergy.infai.org/x")), isTrue);
+    expect(ApiAvailableService.isPlatformUri(
+        Uri.parse("https://api.smartador.com/x")), isFalse);
   });
 
   group("the account key", () {
@@ -212,11 +226,11 @@ void main() {
   test("service addresses follow the platform of the account in use without "
       "a restart", () async {
     await Settings.setAccount("sub-1");
-    expect(NetworksService.uri, startsWith("https://api.senergy.infai.org/"));
-    expect(ProtocolsService.uri, startsWith("https://api.senergy.infai.org/"));
+    expect(NetworksService.uri, startsWith("https://api.senergy-platform.de/"));
+    expect(ProtocolsService.uri, startsWith("https://api.senergy-platform.de/"));
     expect(FcmTokenService.baseUrl,
-        startsWith("https://api.senergy.infai.org/"));
-    expect(DeviceTypesService.uri, startsWith("https://api.senergy.infai.org/"));
+        startsWith("https://api.senergy-platform.de/"));
+    expect(DeviceTypesService.uri, startsWith("https://api.senergy-platform.de/"));
 
     await Settings.setAccount("smartador:sub-1");
 

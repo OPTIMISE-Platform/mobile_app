@@ -344,7 +344,8 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   static PlatformConfig? _platformOfCredentials(oauth2.Credentials? credentials) {
-    final host = credentials?.tokenEndpoint?.host.toLowerCase();
+    final issuedAt = _issuedAt(credentials);
+    final host = issuedAt?.host.toLowerCase();
     if (host == null) return null;
     for (final candidate in PlatformConfig.all) {
       String? url;
@@ -355,7 +356,30 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (Uri.tryParse(url ?? '')?.host.toLowerCase() == host) return candidate;
     }
+    // Issued before the platform's auth server moved.
+    for (final candidate in PlatformConfig.all) {
+      if (TokenGuard.authServerOf(candidate, issuedAt) != null) return candidate;
+    }
     return null;
+  }
+
+  /// Where [credentials] were issued: their token endpoint, else the issuer
+  /// their tokens name, which credentials moved from before have alone.
+  static Uri? _issuedAt(oauth2.Credentials? credentials) {
+    if (credentials == null) return null;
+    final endpoint = credentials.tokenEndpoint;
+    if (endpoint != null) return endpoint;
+    final issuer = _claimsOf(credentials)['iss'];
+    return issuer is String ? Uri.tryParse(issuer) : null;
+  }
+
+  /// The auth server of [platform] that issued [credentials], else the
+  /// configured one. Keycloak refreshes and revokes a token only at the
+  /// address it was issued at.
+  static String? _authServerOf(
+      PlatformConfig platform, oauth2.Credentials? credentials) {
+    final issuer = TokenGuard.authServerOf(platform, _issuedAt(credentials));
+    return issuer ?? Settings.getKeycloakUrl(platform);
   }
 
   static bool _isSessionPlatform(PlatformConfig platform) =>
@@ -365,8 +389,9 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   /// auth server can be changed at runtime.
   String get discoveryUrl => _discoveryUrlOf(sessionPlatform);
 
-  static String _discoveryUrlOf(PlatformConfig platform) =>
-      "${Settings.getKeycloakUrl(platform) ?? 'https://localhost'}/auth/realms/${platform.realm}/.well-known/openid-configuration";
+  /// At [authServer], by default the configured one.
+  static String _discoveryUrlOf(PlatformConfig platform, [String? authServer]) =>
+      "${authServer ?? Settings.getKeycloakUrl(platform) ?? 'https://localhost'}/auth/realms/${platform.realm}/.well-known/openid-configuration";
 
   /// Stores [platform] for the next login and forgets what was discovered of
   /// the previous auth server. Only while signed out: a session stays with the
@@ -651,17 +676,22 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(_retireLegacy());
       return null;
     }
-    // Without its token endpoint unless a discovery has run: the first
-    // refresh discovers it, and the migration does not wait for the network.
-    final credentials = oauth2.Credentials(
-      accessToken,
-      refreshToken: values['REFRESH_TOKEN'],
-      idToken: idToken,
-      tokenEndpoint:
-          _discoveries[_discoveryUrlOf(_platformOf(session))]?.tokenEndpoint,
-      expiration: DateTime.fromMillisecondsSinceEpoch(
-          int.tryParse(values['EXPIRES_ON'] ?? '') ?? 0),
-    );
+    // Without its token endpoint unless a discovery of its issuer has run:
+    // the first refresh discovers it, and the migration does not wait for the
+    // network.
+    oauth2.Credentials moved({Uri? tokenEndpoint}) => oauth2.Credentials(
+          accessToken,
+          refreshToken: values['REFRESH_TOKEN'],
+          idToken: idToken,
+          tokenEndpoint: tokenEndpoint,
+          expiration: DateTime.fromMillisecondsSinceEpoch(
+              int.tryParse(values['EXPIRES_ON'] ?? '') ?? 0),
+        );
+    final platform = _platformOf(session);
+    final credentials = moved(
+        tokenEndpoint: _discoveries[
+                _discoveryUrlOf(platform, _authServerOf(platform, moved()))]
+            ?.tokenEndpoint);
     // The previous values go only once the new ones are stored; until then
     // the next start moves them again.
     if (await _store(session, credentials, changes)) {
@@ -801,8 +831,10 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   /// per URL. [retryNow] false leaves it alone within [setupRetryInterval] of
   /// a failed one. [bound] limits the wait, not the request.
   Future<_Discovery?> _discover(PlatformConfig platform,
-      {required bool retryNow, required Duration bound}) async {
-    final url = _discoveryUrlOf(platform);
+      {required bool retryNow,
+      required Duration bound,
+      String? authServer}) async {
+    final url = _discoveryUrlOf(platform, authServer);
     final known = _discoveries[url];
     if (known != null) return known;
     final failedAt = _discoveryFailedAt[url];
@@ -929,7 +961,9 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
     var request = from;
     if (from.tokenEndpoint == null) {
       final discovery = await _discover(platform,
-          retryNow: bound != null, bound: bound ?? clientSetupTimeout);
+          retryNow: bound != null,
+          bound: bound ?? clientSetupTimeout,
+          authServer: _authServerOf(platform, from));
       if (discovery == null || !identical(session.credentials, from)) {
         return null;
       }
@@ -2130,14 +2164,16 @@ class Auth extends ChangeNotifier with WidgetsBindingObserver {
   @visibleForTesting
   Future<void> get fcmDeregistrationsForTest => _fcmDeregistrations;
 
-  /// Revokes the refresh token at [platform]; false when the auth server
-  /// could not be discovered, as when it does not answer.
+  /// Revokes the refresh token at the auth server of [platform] that issued
+  /// it; false when that could not be discovered, as when it does not answer.
   Future<bool> _revoke(
       PlatformConfig platform, oauth2.Credentials credentials) async {
     final token = credentials.refreshToken;
     if (token == null) return true;
-    final discovery =
-        await _discover(platform, retryNow: true, bound: logoutTimeout);
+    final discovery = await _discover(platform,
+        retryNow: true,
+        bound: logoutTimeout,
+        authServer: _authServerOf(platform, credentials));
     if (discovery == null) return false;
     final endpoint = discovery.revocationEndpoint;
     if (endpoint == null) return true;

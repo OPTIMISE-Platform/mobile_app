@@ -57,7 +57,7 @@ void main() {
       "server still wins", () async {
     await Settings.setLoginPlatform(PlatformConfig.optimise);
     expect(Auth().discoveryUrl,
-        "https://auth.senergy.infai.org/auth/realms/master/.well-known/openid-configuration");
+        "https://auth.senergy-platform.de/auth/realms/master/.well-known/openid-configuration");
     await Auth().selectPlatform(PlatformConfig.smartador);
     expect(Auth().discoveryUrl,
         "https://auth.smartador.com/auth/realms/master/.well-known/openid-configuration");
