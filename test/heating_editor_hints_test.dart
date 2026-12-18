@@ -223,4 +223,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text("Heating plan"), findsNothing);
   });
+
+  testWidgets("the plan page keeps its last button above the system navigation bar", (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.viewPadding = const FakeViewPadding(bottom: 48);
+    tester.view.padding = const FakeViewPadding(bottom: 48);
+    addTearDown(tester.view.reset);
+    final plan = HeatingPlan.parse('{"windows":[]}', 17);
+    await tester.pumpWidget(MaterialApp(home: HeatingZonesEditPage(initial: plan, thermostats: const [_t])));
+    await tester.pumpAndSettle();
+    final list = tester.widget<ListView>(find.byType(ListView).first);
+    expect(list.padding!.resolve(TextDirection.ltr).bottom, greaterThanOrEqualTo(48));
+  });
 }

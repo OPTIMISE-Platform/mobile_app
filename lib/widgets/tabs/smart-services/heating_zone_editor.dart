@@ -319,7 +319,7 @@ class _HeatingZonesEditPageState extends State<HeatingZonesEditPage> {
           actions: [TextButton(onPressed: _current == null ? null : _save, child: const Text("Save"))],
         ),
         body: ListView(
-          padding: const EdgeInsets.all(Spacing.md),
+          padding: Spacing.listPadding(context, horizontal: Spacing.md),
           children: [
             if (_behaviour != null && !_behaviour!.isEmpty)
               HeatingBehaviourSection(value: _behaviour!, onChanged: (b) => setState(() => _behaviour = b)),
