@@ -14,6 +14,8 @@
  *  limitations under the License.
  */
 
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:open_location_picker/open_location_picker.dart';
@@ -32,6 +34,21 @@ TileLayer osmTileLayer(TileLayer defaultLayer) => TileLayer(
       userAgentPackageName: osmUserAgentPackageName,
       tileBuilder: defaultLayer.tileBuilder,
     );
+
+/// The coordinates of a stored location value, null when there are none. The automation-engine returns an
+/// instance's value as JSON text, an unset parameter as "".
+LatLng? storedLatLng(dynamic value) {
+  if (value is String) {
+    try {
+      value = value.trim().isEmpty ? null : jsonDecode(value);
+    } on FormatException {
+      return null;
+    }
+  }
+  if (value is! Map) return null;
+  final lat = value["Latitude"], lon = value["Longitude"];
+  return lat is num && lon is num ? LatLng(lat.toDouble(), lon.toDouble()) : null;
+}
 
 class Location extends StatefulWidget {
   final Characteristic characteristic;
@@ -68,16 +85,22 @@ class _LocationState extends State<Location> {
   }
 
   Future<void> _initLocation() async {
-    if (widget.characteristic.value != null &&
-        widget.characteristic.value["Latitude"] != null &&
-        widget.characteristic.value["Longitude"] != null) {
+    final stored = storedLatLng(widget.characteristic.value);
+    if (stored != null) {
       initial = FormattedLocation.fromLatLng(
-        lat: widget.characteristic.value["Latitude"],
-        lon: widget.characteristic.value["Longitude"],
+        lat: stored.latitude,
+        lon: stored.longitude,
         displayName: widget.characteristic.value_label ?? "",
       );
     } else {
-      final pos = await determinePosition();
+      Position? pos;
+      try {
+        pos = await determinePosition().timeout(const Duration(seconds: 10));
+      } catch (e) {
+        // Without a position fix or permission the picker starts at the default place instead of spinning.
+        debugPrint("Location: no position: $e");
+      }
+      if (!mounted) return;
 
       if (pos != null) {
         initial = FormattedLocation.fromLatLng(
@@ -106,7 +129,7 @@ class _LocationState extends State<Location> {
       widget.characteristic.value_label = initial!.displayName;
     }
 
-    setState(() => loading = false);
+    if (mounted) setState(() => loading = false);
   }
 
   @override
