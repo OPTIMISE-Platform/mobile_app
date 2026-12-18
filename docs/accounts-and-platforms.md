@@ -36,6 +36,33 @@ use, or of the login choice while there is none. The outage mark, the online
 check and the live broker follow it (`docs/platform-outage.md`,
 `docs/live-values.md`).
 
+## A platform that moved host names
+
+A platform entry lists the addresses it had before in `formerApiUrls` and
+`formerKeycloakUrls` (OPTIMISE since December 2026). New logins, API calls and
+the live broker use the current ones. The former ones serve what dates from
+before the move:
+
+- **Refresh and revocation at the issuing host.** Keycloak refreshes and
+  revokes a token only at the address that issued it. `Auth` therefore sends
+  both to the auth server the credentials came from (`_issuedAt`: their token
+  endpoint, else the `iss` of the token, which migrated credentials alone
+  carry). Such a session keeps using the old auth server until it ends, the
+  next login lands on the new one.
+- **Platform of stored credentials.** The issuing host is matched against all
+  known auth servers of each platform (`TokenGuard.authServerOf`), so a
+  session from before the move still finds its platform.
+- **Stored overrides.** Saving the server settings stores the defaults of that
+  moment. An override that names a former default (`PlatformConfig.sameServer`:
+  scheme, host, port and path alike, trailing slashes aside) counts as none,
+  so the device follows the move.
+- **TokenGuard.** Without an override a token may go to the current and the
+  former addresses (`apiServers`, `authServers`), because URLs the platform
+  made before the move still point to the old API host. Under a real override
+  only the overridden server gets it.
+- **HTTP cache.** Its entries are keyed by URL, so responses cached under the
+  old API host miss once after the update.
+
 ## Accounts
 
 - **Key.** An account is identified by `PlatformConfig.accountKey(sub)`: the
