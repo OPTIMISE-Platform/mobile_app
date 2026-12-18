@@ -24,6 +24,7 @@ import 'package:mobile_app/widgets/tabs/dashboard/dashboard.dart' show heightUni
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/base.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/heating_schedule.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/shared/widget_info.dart';
+import 'package:mobile_app/widgets/tabs/smart-services/heating_behaviour.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_model.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/instance_parameters.dart';
 
@@ -130,6 +131,54 @@ void main() {
     expect(sent["thermostats"]["value"], json.decode(_thermostats));
     expect(sent["schedule"]["value"], plan.serialise());
     expect(sent["setback"]["value"], 18);
+  });
+
+  test("saving writes manual and warmup in the same save, only to parameters the release has", () async {
+    final instance = await SmartServiceService.getInstance("inst-1");
+    final plan = HeatingPlan.parse('{"windows":[]}', 17);
+    const behaviour = HeatingBehaviour(manual: "120", warmup: "plan");
+
+    // the release of the setup has neither parameter: nothing is added
+    await saveHeatingPlan(instance, plan, behaviour: behaviour);
+    expect(sentParameters().keys, ["thermostats", "schedule", "setback"]);
+
+    backend.requests.clear();
+    backend.serveJson("GET", "$_repo/releases/rel-1/parameters", 200, [
+      _param("thermostats", "https://schema.org/Text", multiple: true),
+      _param("schedule", "https://schema.org/Text"),
+      _param("setback", "https://schema.org/Integer"),
+      _param("manual", "https://schema.org/Text"),
+      _param("warmup", "https://schema.org/Text"),
+    ]);
+    final withBoth = {
+      ..._instance(),
+      "parameters": [
+        ..._instance()["parameters"] as List,
+        {"id": "manual", "label": "Manual", "value": "next", "value_label": null},
+        {"id": "warmup", "label": "Warm-up", "value": "show", "value_label": null},
+      ],
+    };
+    backend.serveJson("GET", "$_repo/instances/inst-1", 200, withBoth);
+
+    await saveHeatingPlan(instance, plan, behaviour: behaviour);
+    final sent = sentParameters();
+    expect(sent["manual"]["value"], "120");
+    expect(sent["warmup"]["value"], "plan");
+
+    backend.requests.clear();
+    await saveHeatingPlan(instance, plan);
+    expect(sentParameters()["manual"]["value"], "next", reason: "without a behaviour the stored values go out unchanged");
+  });
+
+  test("the behaviour is read for the parameters the release has", () async {
+    backend.serveJson("GET", "$_repo/releases/rel-1/parameters", 200, [
+      _param("schedule", "https://schema.org/Text"),
+      _param("manual", "https://schema.org/Text"),
+    ]);
+    final instance = await SmartServiceService.getInstance("inst-1");
+    final b = await loadHeatingBehaviour(instance);
+    expect(b.manual, "next");
+    expect(b.warmup, isNull);
   });
 
   test("saving uses the thermostats the instance has now, not those of the last refresh", () async {
