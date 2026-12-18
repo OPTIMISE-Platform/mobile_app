@@ -227,15 +227,17 @@ class ApiAvailableService {
     }
   }
 
-  /// Whether [uri] addresses the platform's API or auth server.
+  /// Whether [uri] addresses the platform's API or auth server; without an
+  /// override also at an address the platform had before.
   static bool isPlatformUri(Uri uri) {
     if (!Settings.isInitialized) return false;
     final host = uri.host.toLowerCase();
     if (host.isEmpty) return false;
     final platform = Auth.sessionPlatform;
-    return [Settings.getApiUrl(platform), Settings.getKeycloakUrl(platform)]
-        .any((url) =>
-        url != null && Uri.tryParse(url)?.host.toLowerCase() == host);
+    return [
+      ...platform.apiServers(Settings.getApiUrl(platform)),
+      ...platform.authServers(Settings.getKeycloakUrl(platform)),
+    ].any((url) => Uri.tryParse(url)?.host.toLowerCase() == host);
   }
 
   /// Whether the recheck timer runs.

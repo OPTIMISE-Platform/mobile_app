@@ -528,6 +528,18 @@ class Settings {
       _box!.get('$base@${platform.id}') ??
       (platform.id == PlatformConfig.optimise.id ? _box!.get(base) : null);
 
+  /// [_serverOverride], unless it names one of the [formerDefaults] of
+  /// [platform]: saving the server settings stores the defaults of then.
+  static String? _currentOverride(
+      String base, PlatformConfig platform, List<String> formerDefaults) {
+    final value = _serverOverride(base, platform);
+    if (value == null ||
+        formerDefaults.any((url) => PlatformConfig.sameServer(url, value))) {
+      return null;
+    }
+    return value;
+  }
+
   /// Without a platform named or in use, the override is optimise's. Every
   /// write starts before the first await, so the value reads back at once.
   static Future<void> _setServerOverride(
@@ -549,7 +561,8 @@ class Settings {
     if (followed?.keycloakUrl != null) return followed!.keycloakUrl;
     final target = platform ?? _addressedPlatform();
     if (target == null) return null;
-    return _serverOverride(_keycloakUrlKey, target) ?? target.keycloakUrl;
+    return _currentOverride(_keycloakUrlKey, target, target.formerKeycloakUrls) ??
+        target.keycloakUrl;
   }
 
   static Future<void> setKeycloakUrl(String? value, [PlatformConfig? platform]) {
@@ -577,7 +590,8 @@ class Settings {
     if (followed?.apiUrl != null) return followed!.apiUrl;
     final target = platform ?? _addressedPlatform();
     if (target == null) return null;
-    return _serverOverride(_apiUrlKey, target) ?? target.apiUrl;
+    return _currentOverride(_apiUrlKey, target, target.formerApiUrls) ??
+        target.apiUrl;
   }
 
   static Future<void> setApiUrl(String? value, [PlatformConfig? platform]) {
