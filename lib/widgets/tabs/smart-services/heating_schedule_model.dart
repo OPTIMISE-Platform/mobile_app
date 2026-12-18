@@ -495,7 +495,10 @@ class HeatingValueSource {
   final String serviceId;
   final List<String> aspectIds;
 
-  const HeatingValueSource(this.kind, this.serviceId, this.aspectIds);
+  /// The history column of the value in the service's output, dotted as the time series names it.
+  final String? path;
+
+  const HeatingValueSource(this.kind, this.serviceId, this.aspectIds, [this.path]);
 
   String? get aspectId => aspectIds.firstOrNull;
 
@@ -516,10 +519,11 @@ class HeatingValueSource {
   String get functionId => _functionOf(kind);
 }
 
-ContentVariable? _findVariable(ContentVariable v, String functionId, List<String> aspectIds) {
-  if (v.function_id == functionId && aspectIds.every(v.effectiveAspects.contains)) return v;
+(ContentVariable, String)? _findVariable(ContentVariable v, String functionId, List<String> aspectIds, [String parentPath = ""]) {
+  final path = parentPath + (parentPath.isEmpty ? "" : ".") + (v.name ?? "");
+  if (v.function_id == functionId && aspectIds.every(v.effectiveAspects.contains)) return (v, path);
   for (final sub in v.sub_content_variables ?? const <ContentVariable>[]) {
-    final found = _findVariable(sub, functionId, aspectIds);
+    final found = _findVariable(sub, functionId, aspectIds, path);
     if (found != null) return found;
   }
   return null;
@@ -538,9 +542,11 @@ HeatingValueSource? findHeatingValueSource(DeviceType type, HeatingValueKind kin
   };
   for (final service in type.services) {
     for (final output in service.outputs ?? const []) {
-      final v = _findVariable(output.content_variable, functionId, aspectIds);
-      if (v != null) {
-        return HeatingValueSource(kind, service.id, kind == HeatingValueKind.battery ? v.effectiveAspects.take(1).toList() : aspectIds);
+      final found = _findVariable(output.content_variable, functionId, aspectIds);
+      if (found != null) {
+        final (v, path) = found;
+        return HeatingValueSource(
+            kind, service.id, kind == HeatingValueKind.battery ? v.effectiveAspects.take(1).toList() : aspectIds, path);
       }
     }
   }
@@ -617,8 +623,82 @@ class HeatingOverride {
   final double? temperature;
   final DateTime? until;
 
-  const HeatingOverride(this.temperature, this.until);
+  /// Whether [until] was computed from the reports of the set point, not just the next switch.
+  final bool counted;
+
+  const HeatingOverride(this.temperature, this.until, {this.counted = false});
 }
+
+/// How long a set point changed by hand holds: until the next switch, for a number of minutes, or
+/// the plan is sent again right away. The smart service names it in `widget_data` as `manual`.
+class HeatingManualStage {
+  final int? minutes;
+  final bool enforce;
+
+  const HeatingManualStage.next()
+      : minutes = null,
+        enforce = false;
+  const HeatingManualStage.enforce()
+      : minutes = null,
+        enforce = true;
+  const HeatingManualStage.minutes(int this.minutes) : enforce = false;
+
+  /// Missing, empty or unknown values are the old behaviour, [HeatingManualStage.next].
+  factory HeatingManualStage.from(dynamic widgetData) {
+    final raw = widgetData is Map ? widgetData["manual"] : null;
+    final text = raw is String ? raw.trim() : (raw is int ? raw.toString() : "");
+    if (text == "enforce") return const HeatingManualStage.enforce();
+    final n = int.tryParse(text);
+    return n != null && n > 0 ? HeatingManualStage.minutes(n) : const HeatingManualStage.next();
+  }
+}
+
+/// A set point report of a thermostat.
+typedef HeatingReport = ({DateTime time, double value});
+
+/// The first report of the trailing run of reports that deviate by at least 0.5 K from the plan at
+/// their own time, the earliest of that over all [histories] (one per thermostat); null when no
+/// thermostat's newest report deviates.
+DateTime? heatingManualChangeStart(HeatingSchedule schedule, Iterable<List<HeatingReport>> histories) {
+  DateTime? start;
+  for (final history in histories) {
+    final sorted = [...history]..sort((a, b) => a.time.compareTo(b.time));
+    DateTime? first;
+    for (final r in sorted.reversed) {
+      // Tenths as integers, as in [heatingManualOverride].
+      if (((r.value * 10).round() - (schedule.target(r.time.toUtc()) * 10).round()).abs() < 5) break;
+      first = r.time;
+    }
+    if (first != null && (start == null || first.isBefore(start))) start = first;
+  }
+  return start;
+}
+
+/// [o] with the end of the hold of a minutes stage: [minutes] after [start], at most the next
+/// switch. Without a [start] the next switch stays and [HeatingOverride.counted] is false.
+HeatingOverride heatingManualHold(HeatingOverride o, int minutes, DateTime? start) {
+  if (start == null) return o;
+  final end = start.add(Duration(minutes: minutes));
+  final next = o.until;
+  return HeatingOverride(o.temperature, next != null && next.isBefore(end) ? next : end, counted: true);
+}
+
+/// "Set by hand, back to plan at 22:00"; the set points are named in the details when they differ.
+/// A minutes stage names the end of the hold when it is counted, else the next switch as the latest.
+String heatingManualText(DateTime now, HeatingOverride o, [HeatingManualStage stage = const HeatingManualStage.next()]) {
+  final head = o.temperature == null ? "Thermostats set by hand" : "Set by hand";
+  final until = o.until;
+  if (stage.enforce) return "$head, the plan sets ${o.temperature == null ? "them" : "it"} back within a minute";
+  if (until == null) return head;
+  if (stage.minutes != null) {
+    if (!until.isAfter(now)) return "$head, being set back to plan";
+    if (!o.counted) return "$head, back to plan by ${heatingClockText(now, until)} at the latest";
+  }
+  return "$head, back to plan at ${heatingClockText(now, until)}";
+}
+
+/// The window of the set point history for a minutes stage.
+Duration heatingManualHistoryWindow(int minutes) => Duration(minutes: minutes + 15);
 
 /// Whether someone set a thermostat by hand: a set point differs by at least 0.5 K from the plan,
 /// and the last switch lies more than 10 minutes back, because a device needs that long to report
