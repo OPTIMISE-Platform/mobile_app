@@ -30,6 +30,7 @@ import 'package:mobile_app/services/device_commands.dart';
 import 'package:mobile_app/services/device_types.dart';
 import 'package:mobile_app/services/devices.dart';
 import 'package:mobile_app/services/smart_service.dart';
+import 'package:mobile_app/app_state.dart';
 import 'package:mobile_app/shared/error_reporter.dart';
 import 'package:mobile_app/theme.dart';
 import 'package:mobile_app/widgets/shared/toast.dart';
@@ -59,8 +60,8 @@ enum HeatingZoneState { heating, reached, idle, unknown }
 }
 
 /// "Set by hand, back to plan at 22:00"; the set points are named in the details when they differ.
-String heatingManualLine(DateTime now, HeatingOverride o) =>
-    "${o.temperature == null ? "Thermostats set by hand" : "Set by hand"}${o.until == null ? "" : ", back to plan at ${heatingClockText(now, o.until!)}"}";
+String heatingManualLine(DateTime now, HeatingOverride o, [HeatingManualStage stage = const HeatingManualStage.next()]) =>
+    heatingManualText(now, o, stage);
 
 /// A line below the sentence of a zone.
 typedef _Line = ({IconData? icon, String text, bool warn});
@@ -102,6 +103,15 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
   /// Set when the instance has a warm-up export; null for every older instance.
   HeatingWarmupConfig? _warmup;
 
+  /// How long a set point changed by hand holds; the old behaviour without the parameter.
+  HeatingManualStage _manual = const HeatingManualStage.next();
+
+  /// The history column of the set point per thermostat id, with the column's unit conversion.
+  Map<String, ({String serviceId, String path, String? conceptId})> _targetColumns = const {};
+
+  /// The set point reports of the zones that show a counted override, by thermostat id; absent when unread.
+  Map<String, List<HeatingReport>> _targetHistory = const {};
+
   /// The newest export row per zone key; null while unknown or when reading failed.
   Map<String, HeatingWarmupRow>? _warmupRows;
 
@@ -123,6 +133,7 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
   @override
   Future<void> configure(dynamic data) async {
     _warmup = HeatingWarmupConfig.from(data);
+    _manual = HeatingManualStage.from(data);
   }
 
   bool _expanded(HeatingZone zone) => _open[zone.name] ?? _zones!.length == 1;
@@ -134,7 +145,7 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
     final status = _warmupStatus(zone, now), warmupNext = _warmupNextLine(zone, now), learning = _warmupLearning(zone);
     return [
       if (manual != null)
-        (icon: Icons.pan_tool_alt, text: heatingManualLine(now, manual), warn: false)
+        (icon: Icons.pan_tool_alt, text: heatingManualLine(now, manual, _manual), warn: false)
       else if (next != null)
         (icon: null, text: heatingNextLine(now, next), warn: false),
       if (status != null) (icon: Icons.trending_up, text: status, warn: false),
@@ -151,7 +162,11 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
 
   HeatingOverride? _override(HeatingZone zone, DateTime now) {
     final targets = [for (final t in zone.thermostats) ?_values[t.id]?.target];
-    return heatingManualOverride(zone.schedule, targets, now);
+    final o = heatingManualOverride(zone.schedule, targets, now);
+    final minutes = _manual.minutes;
+    if (o == null || minutes == null) return o;
+    final start = heatingManualChangeStart(zone.schedule, [for (final t in zone.thermostats) ?_targetHistory[t.id]]);
+    return heatingManualHold(o, minutes, start);
   }
 
   HeatingWarmupRow? _warmupRow(HeatingZone zone) => _warmupRows?[zone.key];
@@ -217,6 +232,7 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
         return;
       }
       await _loadValues(reuseCommands: true);
+      await _loadTargetHistory();
       await _loadWarmup();
       dashboard.redraw();
     });
@@ -253,7 +269,48 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
       _values = const {};
       _commands = null;
     }
+    await _loadTargetHistory();
     await _loadWarmup();
+  }
+
+  /// Reads the raw set point reports of the last N + 15 minutes, only for the thermostats of zones
+  /// that show an override under a minutes stage. A failure is logged and leaves the next switch as the end.
+  Future<void> _loadTargetHistory() async {
+    _targetHistory = const {};
+    final minutes = _manual.minutes, zones = _zones;
+    if (minutes == null || zones == null) return;
+    final now = DateTime.now().toUtc();
+    final ids = <String>[
+      for (final z in zones)
+        if (heatingManualOverride(z.schedule, [for (final t in z.thermostats) ?_values[t.id]?.target], now) != null)
+          for (final t in z.thermostats)
+            if (_targetColumns.containsKey(t.id)) t.id
+    ];
+    if (ids.isEmpty) return;
+    try {
+      final time = QueriesRequestElementTime(
+          null, now.subtract(heatingManualHistoryWindow(minutes)).toIso8601String(), now.toIso8601String());
+      final results = await DbQueryService.queryAll([
+        for (final id in ids)
+          DbQuery(null, id, _targetColumns[id]!.serviceId, null, null, null, null, time, [
+            QueriesRequestElementColumn(_targetColumns[id]!.path, null, null, null,
+                _targetColumns[id]!.conceptId == null ? null : heatingCelsiusCharacteristicId, _targetColumns[id]!.conceptId)
+          ], null),
+      ]);
+      final history = <String, List<HeatingReport>>{};
+      for (var i = 0; i < ids.length && i < results.length; i++) {
+        final reports = <HeatingReport>[];
+        for (final row in results[i]) {
+          final t = row.length == 2 ? DateTime.tryParse("${row[0]}") : null;
+          final v = row.length == 2 ? heatingNumber(row[1]) : null;
+          if (t != null && v != null) reports.add((time: t.toUtc(), value: v));
+        }
+        history[ids[i]] = reports;
+      }
+      _targetHistory = history;
+    } catch (e, s) {
+      ErrorReporter.log("Could not read the set point history", e, s);
+    }
   }
 
   /// Reads the newest export row of every zone in one request. An export without a table yet
@@ -312,6 +369,7 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
     final types = typeIds.isEmpty ? [] : await DeviceTypesService.getDeviceTypes(typeIds);
     final commands = <DeviceCommand>[];
     final asked = <(String, HeatingValueKind)>[];
+    final columns = <String, ({String serviceId, String path, String? conceptId})>{};
     for (final device in devices) {
       final type = types.where((t) => t.id == device.device_type_id).firstOrNull;
       if (type == null) continue;
@@ -320,8 +378,13 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
         if (source == null) continue;
         commands.add(source.toCommand(device));
         asked.add((device.id, kind));
+        if (kind == HeatingValueKind.target && source.path != null) {
+          final concept = AppState().platformFunctions[source.functionId]?.concept_id;
+          columns[device.id] = (serviceId: source.serviceId, path: source.path!, conceptId: concept == null || concept.isEmpty ? null : concept);
+        }
       }
     }
+    _targetColumns = columns;
     _asked = asked;
     _commands = commands;
   }
