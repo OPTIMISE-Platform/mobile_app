@@ -74,16 +74,20 @@ void main() {
     expect(backend.requests, hasLength(2));
   });
 
+  const shipped = [
+    'https://api.senergy.infai.org/guarded',
+    'https://auth.senergy.infai.org/guarded',
+    'https://api.senergy-platform.de/guarded',
+    'https://auth.senergy-platform.de/guarded',
+  ];
+
   test("a token goes to the addresses its platform has and had by default, "
       "as URLs the platform made before its move point there", () async {
+    await Settings.setApiUrl(null, PlatformConfig.optimise);
+    await Settings.setKeycloakUrl(null, PlatformConfig.optimise);
     final dio = await DioFactory.create(DioConfig.standard);
 
-    for (final url in [
-      'https://api.senergy.infai.org/guarded',
-      'https://auth.senergy.infai.org/guarded',
-      'https://api.senergy-platform.de/guarded',
-      'https://auth.senergy-platform.de/guarded',
-    ]) {
+    for (final url in shipped) {
       await dio.get<dynamic>(url, options: bearer('tok-a'));
     }
 
@@ -100,6 +104,32 @@ void main() {
   });
 
   group("a token is not sent", () {
+    test("to the addresses its platform has or had by default while the "
+        "servers are overridden", () async {
+      final dio = await DioFactory.create(DioConfig.standard);
+
+      for (final url in shipped) {
+        await expectLater(dio.get<dynamic>(url, options: bearer('tok-a')),
+            throwsA(_cancelled),
+            reason: url);
+      }
+      expect(backend.requests, isEmpty);
+    });
+
+    test("to the default API when only the auth server is overridden",
+        () async {
+      await Settings.setApiUrl(null, PlatformConfig.optimise);
+      final dio = await DioFactory.create(DioConfig.standard);
+
+      await dio.get<dynamic>('https://api.senergy.infai.org/guarded',
+          options: bearer('tok-a'));
+      await expectLater(
+          dio.get<dynamic>('https://auth.senergy.infai.org/guarded',
+              options: bearer('tok-a')),
+          throwsA(_cancelled));
+      expect(backend.requests, hasLength(1));
+    });
+
     test("to the API of another platform", () async {
       final dio = await DioFactory.create(DioConfig.standard);
 
@@ -224,6 +254,8 @@ void main() {
     expect(allows('https://auth.localhost.evil.test:8443/token'), isFalse);
     expect(allows('https://localhost/token'), isFalse);
     expect(allows('/token'), isFalse);
+    expect(allows('https://auth.senergy-platform.de/token'), isFalse);
+    expect(allows('https://auth.senergy.infai.org/token'), isFalse);
   });
 
   test("an auth call also goes to the former and the default auth server of "

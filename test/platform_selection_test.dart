@@ -171,6 +171,39 @@ void main() {
           PlatformConfig.optimise.apiUrl);
     });
 
+    test("at a former default of the platform read as none and stay stored, "
+        "as a save of the server settings left them", () async {
+      final box = Hive.box<String>("settings.box");
+      await box.putAll({
+        "api_url@optimise": "https://api.senergy.infai.org:443/",
+        "keycloak_url@optimise": "https://AUTH.senergy.infai.org",
+      });
+
+      expect(Settings.getApiUrl(PlatformConfig.optimise),
+          "https://api.senergy-platform.de");
+      expect(Settings.getKeycloakUrl(PlatformConfig.optimise),
+          "https://auth.senergy-platform.de");
+      expect(box.get("api_url@optimise"), "https://api.senergy.infai.org:443/");
+
+      await box.delete("api_url@optimise");
+      await box.put("api_url", "https://api.senergy.infai.org");
+      expect(Settings.getApiUrl(PlatformConfig.optimise),
+          "https://api.senergy-platform.de",
+          reason: "the value of an earlier version too");
+
+      for (final kept in [
+        "https://api.senergy.infai.org/proxy",
+        "http://api.senergy.infai.org",
+        "https://api.senergy.infai.org:8443",
+      ]) {
+        await box.put("api_url@optimise", kept);
+        expect(Settings.getApiUrl(PlatformConfig.optimise), kept);
+      }
+      await box.put("api_url@smartador", "https://api.senergy.infai.org");
+      expect(Settings.getApiUrl(PlatformConfig.smartador),
+          "https://api.senergy.infai.org");
+    });
+
     test("read back at once, before their write completed", () async {
       await Settings.setAccount("sub-1");
       final stored = Settings.setApiUrl("https://api.override.test");
@@ -211,6 +244,13 @@ void main() {
         Uri.parse("https://auth.senergy.infai.org/x")), isTrue);
     expect(ApiAvailableService.isPlatformUri(
         Uri.parse("https://api.smartador.com/x")), isFalse);
+
+    await Settings.setApiUrl("https://api.override.test");
+    await Settings.setKeycloakUrl("https://auth.override.test");
+    expect(ApiAvailableService.isPlatformUri(
+        Uri.parse("https://api.senergy.infai.org/x")), isFalse);
+    expect(ApiAvailableService.isPlatformUri(
+        Uri.parse("https://auth.override.test/x")), isTrue);
   });
 
   group("the account key", () {

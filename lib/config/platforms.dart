@@ -58,6 +58,45 @@ class PlatformConfig {
   /// [keycloakUrl] and [formerKeycloakUrls].
   List<String> get knownKeycloakUrls => [keycloakUrl, ...formerKeycloakUrls];
 
+  /// The APIs a token of this platform may go to with [configured] in use:
+  /// all known ones while it is one of them, else only the override.
+  List<String> apiServers(String? configured) =>
+      _servers(configured, knownApiUrls);
+
+  /// The auth servers as [apiServers] the APIs.
+  List<String> authServers(String? configured) =>
+      _servers(configured, knownKeycloakUrls);
+
+  static List<String> _servers(String? configured, List<String> known) {
+    if (configured == null) return const [];
+    return known.any((url) => sameServer(url, configured))
+        ? [configured, ...known]
+        : [configured];
+  }
+
+  /// Whether [a] and [b] name the same server: scheme, host, port and path
+  /// alike, trailing slashes aside.
+  static bool sameServer(String? a, String? b) {
+    final server = _serverOf(a);
+    return server != null && server == _serverOf(b);
+  }
+
+  static ({String scheme, String host, int port, String path})? _serverOf(
+      String? url) {
+    final uri = url == null ? null : Uri.tryParse(url.trim());
+    if (uri == null || !uri.hasAuthority || uri.host.isEmpty) return null;
+    var path = uri.path;
+    while (path.endsWith('/')) {
+      path = path.substring(0, path.length - 1);
+    }
+    return (
+      scheme: uri.scheme.toLowerCase(),
+      host: uri.host.toLowerCase(),
+      port: uri.port,
+      path: path,
+    );
+  }
+
   /// [apiUrl] without scheme and without the `api.` prefix, for display.
   String get host {
     final host = Uri.parse(apiUrl).host;

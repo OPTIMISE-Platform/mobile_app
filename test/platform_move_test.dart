@@ -145,6 +145,16 @@ void main() {
     expect(Settings.getAccount(), 'test-account');
   });
 
+  test('a new login goes to the new auth server also when the former one is '
+      'stored as override', () async {
+    await Settings.setKeycloakUrl('https://auth.senergy.infai.org/');
+
+    await _within(Auth().login('user', 'pw'));
+
+    expect(keycloak.discoveries.single.host, _current);
+    expect(store.stored!.tokenEndpoint, _endpoint(_current, 'token'));
+  });
+
   group('a session issued at the former auth server', () {
     setUp(() async {
       await Settings.setAccount('test-account', slot: AccountSlots.legacy);

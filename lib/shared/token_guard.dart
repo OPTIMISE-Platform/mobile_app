@@ -89,33 +89,29 @@ abstract final class TokenGuard {
   static bool allowsAuthCall(PlatformConfig platform, Uri endpoint) =>
       authServerOf(platform, endpoint) != null;
 
-  /// The auth server of [platform] at the origin of [endpoint]: the configured
-  /// one, else one of [PlatformConfig.knownKeycloakUrls]. Null for any other
-  /// origin.
+  /// The auth server of [platform] at the origin of [endpoint], of
+  /// [PlatformConfig.authServers]. Null for any other origin.
   static String? authServerOf(PlatformConfig platform, Uri? endpoint) {
     final target = _originOf(endpoint);
     if (target == null) return null;
-    for (final url in [
-      _configured(() => Settings.getKeycloakUrl(platform)),
-      ...platform.knownKeycloakUrls,
-    ]) {
-      if (url != null && _originOf(Uri.tryParse(url)) == target) return url;
+    for (final url in platform
+        .authServers(_configured(() => Settings.getKeycloakUrl(platform)))) {
+      if (_originOf(Uri.tryParse(url)) == target) return url;
     }
     return null;
   }
 
-  /// The configured API and auth server of the platform, and the addresses it
-  /// has or had by default: URLs it made before a move still point there.
+  /// Without an override also the addresses the platform had before: URLs it
+  /// made before a move still point there.
   static bool _allowed(String platformId, Uri uri) {
     final platform = PlatformConfig.byId(platformId);
     final target = _originOf(uri);
     if (platform == null || target == null) return false;
     return [
-      _configured(() => Settings.getApiUrl(platform)),
-      _configured(() => Settings.getKeycloakUrl(platform)),
-      ...platform.knownApiUrls,
-      ...platform.knownKeycloakUrls,
-    ].any((url) => url != null && _originOf(Uri.tryParse(url)) == target);
+      ...platform.apiServers(_configured(() => Settings.getApiUrl(platform))),
+      ...platform
+          .authServers(_configured(() => Settings.getKeycloakUrl(platform))),
+    ].any((url) => _originOf(Uri.tryParse(url)) == target);
   }
 
   /// Null when the settings cannot be read.
