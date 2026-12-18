@@ -16,6 +16,8 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile_app/models/smart_service.dart';
+import 'package:mobile_app/widgets/tabs/smart-services/heating_behaviour.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_editor.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_model.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_zone_editor.dart';
@@ -129,6 +131,95 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
     await tester.tap(find.text("Discard"));
+    await tester.pumpAndSettle();
+    expect(find.text("Heating plan"), findsNothing);
+  });
+
+  Future<HeatingEdit? Function()> openBehaviour(WidgetTester tester, HeatingBehaviour? behaviour) async {
+    tester.view.physicalSize = const Size(600, 3000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    HeatingEdit? popped;
+    final plan = HeatingPlan.parse('{"windows":[]}', 17);
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(
+        builder: (context) => TextButton(
+          child: const Text("open"),
+          onPressed: () async => popped = await Navigator.push<HeatingEdit>(context,
+              MaterialPageRoute(builder: (_) => HeatingZonesEditPage(initial: plan, thermostats: const [_t], behaviour: behaviour))),
+        ),
+      ),
+    ));
+    await tester.tap(find.text("open"));
+    await tester.pumpAndSettle();
+    return () => popped;
+  }
+
+  Future<void> choose(WidgetTester tester, String current, String option) async {
+    await tester.tap(find.text(current));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(option).last);
+    await tester.pumpAndSettle();
+  }
+
+  List<SmartServiceParameter> stored(Map<String, dynamic> values) =>
+      [for (final e in values.entries) SmartServiceParameter(e.key, e.value, e.key, null)];
+
+  testWidgets("a choice shows only when the release has its parameter", (tester) async {
+    await openBehaviour(tester, HeatingBehaviour.of(["schedule"], stored({})));
+    expect(find.text("Behaviour"), findsNothing);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await openBehaviour(tester, HeatingBehaviour.of(["warmup"], stored({"warmup": "plan"})));
+    expect(find.text("Behaviour"), findsOneWidget);
+    expect(find.text("Heat earlier"), findsOneWidget);
+    expect(find.text("Manual change"), findsNothing);
+  });
+
+  testWidgets("the location hint shows while the instance has no location", (tester) async {
+    await openBehaviour(tester, HeatingBehaviour.of(["manual", "warmup"], stored({"location": " "})));
+    expect(find.text(heatingLocationHint), findsOneWidget);
+    expect(find.text("Until the next switch"), findsOneWidget, reason: "missing values are the defaults");
+    expect(find.text("Show only"), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await openBehaviour(tester, HeatingBehaviour.of(["manual", "warmup"], stored({"location": "Leipzig"})));
+    expect(find.text(heatingLocationHint), findsNothing);
+  });
+
+  testWidgets("a changed choice asks before it is discarded and goes out with the saved edit", (tester) async {
+    final initial = HeatingBehaviour.of(["manual", "warmup"], stored({"manual": "60", "warmup": "show"}));
+    await openBehaviour(tester, initial);
+    expect(find.text("1 hour"), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text("Heating plan"), findsNothing, reason: "nothing changed, so it leaves");
+
+    final popped = await openBehaviour(tester, initial);
+    await choose(tester, "1 hour", "Enforce the plan");
+    await choose(tester, "Show only", "Heat earlier");
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text("Discard changes?"), findsOneWidget);
+    await tester.tap(find.text("Keep editing"));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(TextButton, "Save"));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, "Save").last);
+    await tester.pumpAndSettle();
+    expect(popped()!.behaviour!.manual, "enforce");
+    expect(popped()!.behaviour!.warmup, "plan");
+  });
+
+  testWidgets("setting a choice back to the stored value is not a change", (tester) async {
+    await openBehaviour(tester, HeatingBehaviour.of(["manual"], stored({"manual": "next"})));
+    await choose(tester, "Until the next switch", "2 hours");
+    await choose(tester, "2 hours", "Until the next switch");
+    await tester.pageBack();
     await tester.pumpAndSettle();
     expect(find.text("Heating plan"), findsNothing);
   });

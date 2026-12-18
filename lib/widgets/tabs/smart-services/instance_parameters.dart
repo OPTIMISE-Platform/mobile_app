@@ -19,6 +19,7 @@
 
 import 'package:mobile_app/models/smart_service.dart';
 import 'package:mobile_app/services/smart_service.dart';
+import 'package:mobile_app/widgets/tabs/smart-services/heating_behaviour.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_model.dart';
 
 /// Loads the parameters of the release of [instance] and copies `value` and
@@ -38,9 +39,15 @@ void copyInstanceValues(List<SmartServiceExtendedParameter> parameters, SmartSer
   }
 }
 
-/// Re-reads the instance first, because the PUT replaces every parameter; no release id, since the
+/// The `manual` and `warmup` values of [instance] for the parameters its release has.
+Future<HeatingBehaviour> loadHeatingBehaviour(SmartServiceInstance instance) async {
+  final parameters = await SmartServiceService.getReleaseParameters(instance.release_id);
+  return HeatingBehaviour.of([for (final p in parameters) p.id], instance.parameters);
+}
+
+/// Re-reads the instance first, because the PUT replaces every parameter, and writes [behaviour] in the same save; no release id, since the
 /// release parameters always describe the current version.
-Future<void> saveHeatingPlan(SmartServiceInstance instance, HeatingPlan plan) async {
+Future<void> saveHeatingPlan(SmartServiceInstance instance, HeatingPlan plan, {HeatingBehaviour? behaviour}) async {
   final current = await SmartServiceService.getInstance(instance.id);
   final parameters = await loadInstanceParameters(current);
   // The thermostats may have changed since the plan was edited; a plan that no longer fits must not be sent.
@@ -48,5 +55,9 @@ Future<void> saveHeatingPlan(SmartServiceInstance instance, HeatingPlan plan) as
   if (problem != null) throw HeatingScheduleException("The plan no longer fits the thermostats. $problem");
   parameters.firstWhere((p) => p.id == "schedule").value = plan.serialise();
   parameters.firstWhere((p) => p.id == "setback").value = plan.setback.round();
+  // Only parameters the release has are in the list, so an older release never gets a value it lacks.
+  for (final (id, value) in [("manual", behaviour?.manual), ("warmup", behaviour?.warmup)]) {
+    if (value != null) parameters.where((p) => p.id == id).firstOrNull?.value = value;
+  }
   await SmartServiceService.updateInstanceParameters(current.id, parameters.map((e) => e.toSmartServiceParameter()).toList());
 }

@@ -20,6 +20,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:mobile_app/theme.dart';
+import 'package:mobile_app/widgets/tabs/smart-services/heating_behaviour.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_editor.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_model.dart';
 
@@ -247,13 +248,18 @@ class _HeatingZoneEditorState extends State<HeatingZoneEditor> {
   }
 }
 
-/// The full-screen editor of the widget. Pops with the new plan after the user confirmed the
-/// restart note, or with null when cancelled.
+/// What the edit page hands back: the plan and, when the release has the parameters, the behaviour.
+typedef HeatingEdit = ({HeatingPlan plan, HeatingBehaviour? behaviour});
+
+/// The full-screen editor of the widget. Pops with the edit after the user confirmed the
+/// restart note, or with null when cancelled. [behaviour] is null or empty when the release has
+/// neither parameter.
 class HeatingZonesEditPage extends StatefulWidget {
   final HeatingPlan initial;
   final List<HeatingThermostat> thermostats;
+  final HeatingBehaviour? behaviour;
 
-  const HeatingZonesEditPage({super.key, required this.initial, required this.thermostats});
+  const HeatingZonesEditPage({super.key, required this.initial, required this.thermostats, this.behaviour});
 
   @override
   State<HeatingZonesEditPage> createState() => _HeatingZonesEditPageState();
@@ -262,7 +268,10 @@ class HeatingZonesEditPage extends StatefulWidget {
 class _HeatingZonesEditPageState extends State<HeatingZonesEditPage> {
   // A stored plan that is already invalid cannot be saved as it is.
   late HeatingPlan? _current = widget.initial.problem(widget.thermostats) == null ? widget.initial : null;
-  bool _changed = false;
+  bool _planChanged = false;
+  late HeatingBehaviour? _behaviour = widget.behaviour;
+
+  bool get _changed => _planChanged || _behaviour != widget.behaviour;
 
   Future<void> _leave() async {
     final discard = await showAdaptiveDialog<bool>(
@@ -294,7 +303,7 @@ class _HeatingZonesEditPageState extends State<HeatingZonesEditPage> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    Navigator.pop(context, plan);
+    Navigator.pop<HeatingEdit>(context, (plan: plan, behaviour: _behaviour));
   }
 
   @override
@@ -312,12 +321,14 @@ class _HeatingZonesEditPageState extends State<HeatingZonesEditPage> {
         body: ListView(
           padding: const EdgeInsets.all(Spacing.md),
           children: [
+            if (_behaviour != null && !_behaviour!.isEmpty)
+              HeatingBehaviourSection(value: _behaviour!, onChanged: (b) => setState(() => _behaviour = b)),
             HeatingZoneEditor(
                 initial: widget.initial,
                 thermostats: widget.thermostats,
                 onChanged: (p) => setState(() {
                       _current = p;
-                      _changed = true;
+                      _planChanged = true;
                     }))
           ],
         ),

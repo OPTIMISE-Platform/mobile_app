@@ -36,6 +36,7 @@ import 'package:mobile_app/theme.dart';
 import 'package:mobile_app/widgets/shared/toast.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/dashboard.dart';
 import 'package:mobile_app/widgets/tabs/dashboard/smart_service_widgets/base.dart';
+import 'package:mobile_app/widgets/tabs/smart-services/heating_behaviour.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_editor.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/heating_schedule_model.dart';
 import 'package:mobile_app/widgets/tabs/smart-services/automation_suggestions_load.dart' show exportHasNoTable;
@@ -403,12 +404,22 @@ class SmSeHeatingSchedule extends SmartServiceModuleWidget {
     final current = _plan;
     if (current == null) return;
     final dashboard = context.findAncestorStateOfType<DashboardState>();
-    final plan = await Navigator.push<HeatingPlan>(
-        context, MaterialPageRoute(builder: (_) => HeatingZonesEditPage(initial: current, thermostats: _thermostats)));
     final instance = _instance;
-    if (plan == null || instance == null) return;
+    HeatingBehaviour? behaviour;
+    if (instance != null) {
+      try {
+        behaviour = await loadHeatingBehaviour(instance);
+      } catch (e, s) {
+        // Without the release's parameters the plan stays editable, only the two choices are hidden.
+        ErrorReporter.log("Could not load the heating behaviour", e, s);
+      }
+    }
+    if (!context.mounted) return;
+    final edit = await Navigator.push<HeatingEdit>(context,
+        MaterialPageRoute(builder: (_) => HeatingZonesEditPage(initial: current, thermostats: _thermostats, behaviour: behaviour)));
+    if (edit == null || instance == null) return;
     try {
-      await saveHeatingPlan(instance, plan);
+      await saveHeatingPlan(instance, edit.plan, behaviour: edit.behaviour);
       Toast.showToastNoContext("Heating plan saved. The heating control restarts.");
     } catch (e, s) {
       ErrorReporter.log("Could not save the heating plan", e, s);
