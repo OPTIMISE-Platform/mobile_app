@@ -153,4 +153,18 @@ void main() {
       await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/detail_page_climate_card_${dark ? 'dark' : 'light'}.png'));
     }
   });
+
+  testWidgets('chips of a control without a reading', (tester) async {
+    final d = addDevice('Amplifier');
+    const setSource = 'urn:infai:ses:controlling-function:set-audio-source';
+    register('Audio Source', 'urn:infai:ses:measuring-function:audio-source', setSource,
+        _char('char-source', 'Audio Source', ContentVariable.string,
+            allowed: ['Phono', 'Tuner', 'CD', 'Aux', 'Tape', 'Tape 2']));
+    reinit();
+    d.states.add(state(d, setSource, ['device'], true, 'source'));
+    for (final dark in [false, true]) {
+      await show(tester, d, dark: dark);
+      await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/detail_page_chips_${dark ? 'dark' : 'light'}.png'));
+    }
+  });
 }

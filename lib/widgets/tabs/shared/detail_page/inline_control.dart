@@ -34,10 +34,13 @@ import 'package:mobile_app/widgets/tabs/shared/device_state_action.dart';
 /// Controls the detail page offers in the row itself instead of the dialog.
 /// What none of them fits (structures, text, a start value that is no number)
 /// keeps the dialog button.
-enum InlineControlKind { slider, stepper, choice, dropdown }
+enum InlineControlKind { slider, stepper, choice, chips, dropdown }
 
-/// A segmented button holds at most this many values, a dropdown more.
+/// A segmented button holds at most this many values, chips more.
 const inlineChoiceLimit = 4;
+
+/// Chips, which wrap onto further lines, hold at most this many, a dropdown more.
+const inlineChipLimit = 8;
 
 /// The stepper sends this long after its last tap.
 const inlineControlDebounce = Duration(milliseconds: 800);
@@ -49,7 +52,7 @@ class InlineControlSpec {
   /// Both set for a slider; a stepper holds to those that exist.
   final double? min, max;
 
-  /// The values of a choice or dropdown, as the characteristic lists them.
+  /// The values of a choice, chips or dropdown, as the characteristic lists them.
   final List<dynamic> options;
 
   /// A slider whose track is a gradient (colour temperature), left to right.
@@ -140,8 +143,12 @@ InlineControlSpec? inlineControlSpec(DeviceState control, dynamic start, {Device
     }
   }
   if (options.isNotEmpty && (numeric || c.type == ContentVariable.string)) {
-    return InlineControlSpec(options.length <= inlineChoiceLimit ? InlineControlKind.choice : InlineControlKind.dropdown,
-        integer: integer, options: options);
+    final kind = options.length <= inlineChoiceLimit
+        ? InlineControlKind.choice
+        : options.length <= inlineChipLimit
+            ? InlineControlKind.chips
+            : InlineControlKind.dropdown;
+    return InlineControlSpec(kind, integer: integer, options: options);
   }
   final setpoint = hasAspectNamed(control, 'target') || (reading != null && hasAspectNamed(reading, 'target'));
   if (numeric && start is num && (setpoint || isTemperatureCharacteristic(c, control.functionId))) {
@@ -467,6 +474,33 @@ class _InlineControlState extends State<InlineControl> {
                       }
                     : null,
               ),
+            ),
+          ),
+        ]);
+      case InlineControlKind.chips:
+        final selected = spec.options.indexWhere((o) => o == _shown);
+        return Column(mainAxisSize: MainAxisSize.min, children: [
+          tile(widget.busy ? _spinner : null),
+          Padding(
+            padding: const EdgeInsets.only(left: 16, right: 16, bottom: 8),
+            child: SizedBox(
+              width: double.infinity,
+              child: Wrap(spacing: 8, children: [
+                for (var i = 0; i < spec.options.length; i++)
+                  ChoiceChip(
+                    label: Text(formatValue(spec.options[i])),
+                    showCheckmark: false,
+                    selected: i == selected,
+                    onSelected: _active
+                        ? (_) {
+                            // Picking the shown value again is no change to send.
+                            if (i == selected) return;
+                            setState(() => _draft = spec.options[i]);
+                            _send(spec.options[i]);
+                          }
+                        : null,
+                  ),
+              ]),
             ),
           ),
         ]);

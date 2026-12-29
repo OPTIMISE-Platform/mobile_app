@@ -282,8 +282,9 @@ of the control's function config, the one the dialog works in:
   step 1 for an integer and 0.5 for a float, held to the bounds it has, sends
   800 ms after the last tap; any other number without a range keeps the
   dialog button with its value;
-- allowed values: `SegmentedButton` up to four, else a dropdown, sends on
-  selection; picking the shown value again sends nothing;
+- allowed values: `SegmentedButton` up to four, `ChoiceChip`s up to eight, else
+  a dropdown, sends on selection; picking the shown value again sends nothing.
+  A control without a reading gets them too, with nothing selected;
 - anything else, or a number with no start value: the dialog.
 
 A control with no reading of its own that keeps the dialog opens it on a tap

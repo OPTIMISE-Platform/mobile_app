@@ -184,10 +184,14 @@ void main() {
       expect(inlineControlSpec(control(_setTemp), null), isNull);
     });
 
-    test('allowed values are segments up to four, else a dropdown', () {
+    test('allowed values are segments up to four, chips up to eight, else a dropdown', () {
       registerAll(modes: ['a', 'b', 'c', 'd']);
       expect(inlineControlSpec(control(_setMode), 'a')!.kind, InlineControlKind.choice);
       registerAll(modes: ['a', 'b', 'c', 'd', 'e']);
+      expect(inlineControlSpec(control(_setMode), 'a')!.kind, InlineControlKind.chips);
+      registerAll(modes: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']);
+      expect(inlineControlSpec(control(_setMode), 'a')!.kind, InlineControlKind.chips);
+      registerAll(modes: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']);
       expect(inlineControlSpec(control(_setMode), 'a')!.kind, InlineControlKind.dropdown);
       expect(inlineControlSpec(control(_setMode), null)!.kind, InlineControlKind.dropdown,
           reason: 'no start value, no selection, still settable');
@@ -470,7 +474,7 @@ void main() {
     });
 
     testWidgets('picking the shown value of a dropdown again sends nothing', (tester) async {
-      registerAll(modes: ['a', 'b', 'c', 'd', 'e']);
+      registerAll(modes: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']);
       final d = addDevice();
       d.states
         ..add(state(d, _getMode, false, 'mode', value: 'b'))
@@ -538,6 +542,62 @@ void main() {
 
       expect(controlsSent(backend).single['input'], 'heat');
       expect(d.states.first.value, 'heat');
+    });
+
+    testWidgets('allowed values without a reading are segments with none selected', (tester) async {
+      registerAll(modes: ['auto', 'heat', 'off']);
+      final d = addDevice();
+      d.states.add(state(d, _setMode, true, 'mode'));
+      final backend = answering([null]);
+      await pump(tester, d, backend);
+
+      Set<int> selected() => tester.widget<SegmentedButton<int>>(find.byType(SegmentedButton<int>)).selected;
+      expect(selected(), isEmpty);
+      await tester.runAsync(() async {
+        tester.widget<SegmentedButton<int>>(find.byType(SegmentedButton<int>)).onSelectionChanged!({1});
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      });
+      await tester.pump();
+
+      expect(controlsSent(backend).single['input'], 'heat');
+      expect(selected(), isEmpty, reason: 'the device reports no value, so none is claimed');
+    });
+
+    testWidgets('chips show the reading and send the chosen value, the shown one not again', (tester) async {
+      registerAll(modes: ['a', 'b', 'c', 'd', 'e']);
+      final d = addDevice();
+      d.states
+        ..add(state(d, _getMode, false, 'mode', value: 'b'))
+        ..add(state(d, _setMode, true, 'mode'));
+      final backend = answering(['c']);
+      await pump(tester, d, backend);
+
+      List<ChoiceChip> chips() => tester.widgetList<ChoiceChip>(find.byType(ChoiceChip)).toList();
+      expect([for (final c in chips()) c.selected], [false, true, false, false, false]);
+      await tester.runAsync(() async {
+        chips()[1].onSelected!(false);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      });
+      await tester.pump();
+      expect(backend.requests, isEmpty);
+
+      await tester.runAsync(() async {
+        chips()[2].onSelected!(true);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      });
+      await tester.pump();
+      expect(controlsSent(backend).single['input'], 'c');
+      expect([for (final c in chips()) c.selected], [false, false, true, false, false]);
+    });
+
+    testWidgets('a number without a reading keeps the dialog button', (tester) async {
+      registerAll();
+      final d = addDevice();
+      d.states.add(state(d, _setLevel, true, 'level'));
+      await pump(tester, d, answering([1]));
+
+      expect(find.byType(InlineControl), findsNothing);
+      expect(find.widgetWithIcon(IconButton, Icons.input), findsOneWidget);
     });
 
     testWidgets('a structure keeps the dialog button', (tester) async {

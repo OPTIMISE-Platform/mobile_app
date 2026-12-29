@@ -533,6 +533,33 @@ class _DetailPageState extends State<DetailPage> with ResumeRefreshMixin {
           continue;
         }
 
+        // Without a start value only allowed values get a spec: they are set in
+        // place also when the device reports none, with nothing selected then.
+        final choice = isReadingInput(element) ? null : inlineControlSpec(element, null);
+        if (choice != null) {
+          controlWidgets.insert(
+            element.functionId,
+            (
+              rowKey: _rowKey(element),
+              tile: InlineControl(
+                spec: choice,
+                value: inlineStartValue(element, states, isGroup: isGroup)?.value,
+                unit: controlUnit(element),
+                busy: element.transitioning ||
+                    readingsOfControl(element, states, isGroup: isGroup).any((s) => s.transitioning),
+                enabled: unavailability == null,
+                onSend: (value) => _performAction(connectionStatus, context, element, states, value),
+                tile: (trailing) => ListTile(
+                  title: Text(label.title),
+                  subtitle: label.subtitle.isEmpty ? null : Text(label.subtitle),
+                  trailing: trailing,
+                ),
+              ),
+            ),
+          );
+          continue;
+        }
+
         controlWidgets.insert(
           element.functionId,
           (
